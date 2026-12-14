@@ -40,9 +40,16 @@ local _M = {
             confidence = 2
         },
         {
-            pattern = [[(?:^|[^a-zA-Z0-9_])(?:id|sh|bash|cat|whoami|uname|netstat|ifconfig|wget|curl|chmod|chown|find|grep|echo|kill)(?=[\s;|&`$<>(){}\[\]'"]|$)]],
+            -- 注意：id/sh/cat/grep/find/dir/net 等词在 XML 标签、JSON 键里是普通标识符（<id>、isModify、?name=），
+            -- 裸命令名不具判别力，已下线；盲注 payload 走 /bin/sh、bash、$(...) 等强特征规则
+            pattern = [[(?:^|[^a-zA-Z0-9_<>&;])(?:whoami|uname|netstat|ifconfig|wget|curl|chmod|chown|kill)(?=[\s;|&`$(){}\[\]'"]|$)]],
             name = "Common Linux Commands",
             confidence = 2
+        },
+        {
+            pattern = [[(?:^|[\s;|&`$(){}'"=])(?:/usr)?/bin/(?:sh|bash|zsh|ksh|csh)\b|/bin/[di]d\b]],
+            name = "Shell Path Command",
+            confidence = 3
         },
         {
             pattern = [[(?:/etc/passwd|/etc/shadow|/etc/hosts|/var/log/|/tmp/|/home/)]],
@@ -98,6 +105,12 @@ local _M = {
         {
             pattern = [[\b(?:bash|sh|zsh)\s+-i\s+>&|/dev/(?:tcp|udp)/\d{1,3}\.\d{1,3}|\bnc(?:\.traditional)?\s+(?:-[a-z]*e\s+|-[a-z]*c\s+)]],
             name = "Reverse Shell Payload",
+            confidence = 3
+        },
+        {
+            -- net 在 REST/SOAP 里常见（<net>、netAmount），仅保留 net user/localgroup/share 等高判别力子命令
+            pattern = [[(?:^|[^a-zA-Z0-9_<>])(?:grep|find|dir)\s+-(?!\d)[a-zA-Z]|(?:^|[^a-zA-Z0-9_<>])net\s+(?:user|localgroup|share)\s+\S+]],
+            name = "Shell Command Flag Form",
             confidence = 3
         }
     }

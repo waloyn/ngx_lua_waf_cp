@@ -10,7 +10,8 @@ local _M = {
         confidence = 3
       },
       {
-        pattern = [[ <iframe\b[^>]*> ]],
+        -- 需覆盖到标签结束：<a><script></a> 是散文，<iframe src=//...> 是正常嵌入
+        pattern = [[ <iframe\b[^>]*>[^<]*</iframe\s*> ]],
         name = "Iframe Tag Injection",
         confidence = 3
       },
@@ -25,12 +26,12 @@ local _M = {
         confidence = 3
       },
       {
-        pattern = [[ <style\b[^>]*>[\s\S]*?</style> ]],
+        pattern = [[ <style\b[^>]*>[^<]*</style\s*> ]],
         name = "Style Tag Injection",
         confidence = 3
       },
       {
-        pattern = [[ <link\b[^>]*(?:href|src)\s*=[\s\S]*?> ]],
+        pattern = [[ <link\b[^>]*?(?:href|src)\s*=\s*["']?\s*(?:https?:)?//[^>]*> ]],
         name = "Link Tag Injection",
         confidence = 3
       },
@@ -65,7 +66,7 @@ local _M = {
         confidence = 3
       },
       {
-        pattern = [[ <math\b[^>]*> ]],
+        pattern = [[ <math\b[^>]*>[^<]*</math\s*> ]],
         name = "MathML Tag Injection",
         confidence = 2
       },
@@ -80,12 +81,12 @@ local _M = {
         confidence = 3
       },
       {
-        pattern = [[ <iframe\b[^>]*\ssrcdoc\s*= ]],
+        pattern = [[ <iframe\b[^>]*\ssrcdoc\s*=(?=\s*["'][\s\S]*?<) ]],
         name = "Iframe Srcdoc Injection",
         confidence = 3
       },
       {
-        pattern = [[ <form\b[^>]*\saction\s*=\s*["']?\s*javascript: ]],
+        pattern = [[ <form\b[^>]*?\saction\s*=\s*(?=["']\s*javascript:) ]],
         name = "Form Action JavaScript URI",
         confidence = 3
       },
@@ -95,7 +96,7 @@ local _M = {
         confidence = 3
       },
       {
-        pattern = [[ <[a-z][^>]*\sstyle\s*=\s*["'][^"']*(?:behavior\s*:\s*url|-moz-binding\s*:|expression\s*\() ]],
+        pattern = [=[ <[a-z][^>]*\sstyle\s*=\s*["'][^"']*(?:behavior\s*:\s*url|-moz-binding|expression\s*|background\s*:[^;]*javascript:) ]=],
         name = "CSS-based XSS",
         confidence = 3
       },

@@ -4,10 +4,17 @@ local _M = {
     level = "high",
     position = "uri,body,cookie",
     rules = {
-        -- Java 反序列化
+        -- 长度前缀串（H4sIAxxx、rO0ABxxx）命中率极低：任何 gzip'd/base64 业务字段都可能以 H4sIA 打头
+        -- （如报表 SOAP 接口的 gzip 报表数据），故去掉该段，只保留 ACC ED 魔数
         {
-            pattern = [[(?:rO0AB|H4sIA|aced0005)]],
+            pattern = [[rO0AB|aced0005]],
             name = "Java Serialized Object (Base64/Hex)",
+            confidence = 3
+        },
+        {
+            -- gzip 压缩的 Java 序列化流：base64 前缀 H4sI + Java 序列化魔数/常见 gadget 包名
+            pattern = [[H4sI[A-Za-z0-9+/]{16,}[A-Za-z0-9+/]*?(?:rO0AB|org/apache|com/sun/org/apache|aced0005)]],
+            name = "Gzip Java Serialized Object",
             confidence = 3
         },
         {

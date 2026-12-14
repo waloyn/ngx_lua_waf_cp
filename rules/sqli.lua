@@ -66,7 +66,9 @@ local _M = {
       confidence = 3
     },
     {
-      pattern = [[ ['"]\s*(?:--|#|/\*) ]],
+      -- 分隔符必须紧跟换行或行尾：XML/JSON 里 <id>96adf6cc-...</id>、颜色 #fff 等合法值不再命中；
+      -- 注入时闭合引号后的注释会一直截断到行尾
+      pattern = [[ ['"]\s*(?:--|#|/\*)[^\n]{0,200}$ ]],
       name = "SQL Comment Truncation",
       confidence = 2
     },

@@ -435,7 +435,12 @@ function Waf:attack()
         end
     end
 
-    local body = decoder.unescape(self:_getRawBody(), max_decode_count)
+    -- multipart 上传：先去掉文件正文再归一化匹配（文件名/字段/段头仍参与匹配），
+    -- 避免 xls、zip 等二进制体的随机字节命中载荷特征
+    local raw_body = self:_getRawBody()
+    local body = decoder.unescape(
+        decoder.strip_multipart_files(raw_body, ngx.var.content_type or self.headers["content-type"]),
+        max_decode_count)
     if body == nil then
         if self:inAttack("Malicious encoding - Body", "", "high", "恶意编码攻击", self.possibly_count) then
             self:ret403("Malicious encoding detected.")
