@@ -13,6 +13,7 @@
 local _M = {}
 
 local bit = require "bit"
+local security = require 'security'
 
 local DICT_NAME = "nova_waf"
 local VERIFY_URI = "/_waf_challenge/verify"
@@ -65,46 +66,31 @@ end
 -- 挑战签名密钥：优先使用配置，其次由首个 Worker 写入共享字典，保证多 Worker 一致
 local SECRET_CACHE = nil
 local function secret()
-    if SECRET_CACHE then
-        return SECRET_CACHE
-    end
-    local s = cfg("challenge_secret", "")
-    if s ~= "" then
-        SECRET_CACHE = s
-        return s
-    end
-    local dict = shared()
-    if not dict then
-        return "nova-waf-challenge-fallback"
-    end
+    local s = cfg('challenge_secret', '')
+    if s ~= '' then return s end
+    if SECRET_CACHE then return SECRET_CACHE end
+    local dict = ngx.shared.nova_waf_keys
+    if not dict then return nil end
     local cached = dict:get(SECRET_KEY)
     if cached then
         SECRET_CACHE = cached
         return cached
     end
-    local generated = ngx.md5(
-        tostring(ngx.now()) .. tostring(ngx.worker.pid()) ..
-        tostring(math.random(1, 2147483646)) .. tostring(ngx.var and ngx.var.request_id or "")
-    )
-    dict:add(SECRET_KEY, generated, 0)
-    -- 并发下 add 可能失败，以字典中的值为准
-    local final = dict:get(SECRET_KEY) or generated
+    local generated = security.randomHex(32)
+    if not generated then return nil end
+    dict:safe_add(SECRET_KEY, generated, 0)
+    -- Allocation failure must not create inconsistent worker-local signing keys.
+    local final = dict:get(SECRET_KEY)
     SECRET_CACHE = final
     return final
 end
 
 local function random_hex(bytes)
-    local t = {}
-    for i = 1, bytes do
-        t[i] = string.format("%02x", math.random(0, 255))
-    end
-    return table.concat(t)
+    return assert(security.randomHex(bytes))
 end
 
 local function new_challenge_id()
-    local seed = tostring(ngx.now()) .. random_hex(16) ..
-        tostring(ngx.var and ngx.var.request_id or "") .. tostring(ngx.worker.pid())
-    return ngx.md5(seed)
+    return random_hex(16)
 end
 
 -- HTML 转义，防止把请求数据反射进页面造成 XSS
@@ -134,11 +120,11 @@ end
 
 -- ============ 通行 Cookie ============
 
--- 双层哈希构造 MAC：外层以 secret 前缀覆盖整体，内层绑定 IP/过期时间，
--- 避免单层 md5(secret..msg) 受到长度扩展攻击。
+-- Standard HMAC with a CSPRNG key; old MD5 cookies deliberately expire on upgrade.
 local function signature(ip, exp, rand)
-    local inner = ngx.md5(secret() .. "|" .. tostring(ip or "") .. "|" .. tostring(exp))
-    return ngx.md5(secret() .. "|" .. tostring(rand) .. "|" .. inner)
+    local key = secret()
+    if not key then return nil end
+    return security.hex(ngx.hmac_sha1(key, tostring(ip or '') .. '|' .. tostring(exp) .. '|' .. tostring(rand)))
 end
 
 local function read_cookie()
@@ -166,21 +152,19 @@ function _M.is_passed(ctx)
         return false
     end
     local exp, rand, sig = value:match("^(%d+)%.([a-f0-9]+)%.([a-f0-9]+)$")
-    if not exp then
-        return false
-    end
+    if not exp or #exp > 12 or #rand ~= 16 or #sig ~= 40 then return false end
     exp = tonumber(exp)
     local now = ngx.time()
     if not exp or exp < now or exp > now + 86400 * 7 then
         return false
     end
     local expect = signature(ctx.ip, exp, rand)
-    return expect == sig
+    return security.equal(expect, sig)
 end
 
 -- 通过挑战后签发 Cookie
 local function pass_cookie(ctx)
-    local ttl = math.max(60, cfg_num("cc_challenge_ttl", 1800))
+    local ttl = math.max(60, math.min(86400 * 7, cfg_num('cc_challenge_ttl', 1800)))
     local exp = ngx.time() + ttl
     local rand = random_hex(8)
     local value = tostring(exp) .. "." .. rand .. "." .. signature(ctx.ip, exp, rand)
@@ -289,8 +273,9 @@ local CAPTCHA_CHARS = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 
 local function random_captcha(len)
     local out = {}
+    local bytes = assert(security.random(len))
     for i = 1, len do
-        local idx = math.random(1, #CAPTCHA_CHARS)
+        local idx = bytes:byte(i) % #CAPTCHA_CHARS + 1
         out[i] = CAPTCHA_CHARS:sub(idx, idx)
     end
     return table.concat(out)
@@ -546,9 +531,7 @@ function _M.issue(ctx, opts)
     end
 
     local dict = shared()
-    if not dict then
-        return false, false
-    end
+    if not dict or not secret() then return false, false end
 
     local ip = tostring(ctx.ip or "")
     local ua = behavior_header(ctx, "user-agent") or ""
@@ -576,9 +559,8 @@ function _M.issue(ctx, opts)
         local issue_key = CHAL_ISSUE_PREFIX .. ip
         local issue_window = math.max(30, cfg_num("cc_challenge_fail_time", 600))
         local issue_max = math.max(3, cfg_num("cc_challenge_issue_max", 20))
-        local issue_count = dict:incr(issue_key, 1, 0, issue_window) or 1
-        dict:expire(issue_key, issue_window)
-        if issue_count > issue_max then
+        local issue_count = dict:incr(issue_key, 1, 0, issue_window)
+        if not issue_count or issue_count > issue_max then
             ngx.log(ngx.WARN, "challenge issue limit reached: ", ip, " count=", issue_count)
             return false, false
         end
@@ -601,8 +583,9 @@ function _M.issue(ctx, opts)
         local packed = table.concat({
             kind, ip, string.format("%.3f", issued_at), data1, data2, back
         }, "|")
-        dict:set(CHAL_PREFIX .. id, packed, CHAL_TTL)
-        dict:set(ip_key, id, CHAL_TTL)
+        local stored = dict:safe_set(CHAL_PREFIX .. id, packed, CHAL_TTL)
+        if not stored then return false, false end
+        if not dict:safe_set(ip_key, id, CHAL_TTL) then dict:delete(CHAL_PREFIX .. id);return false, false end
         ctx.count:addChallengeCount("issued", kind)
         bump_challenge_level(ctx, opts.reason)
         created = true
@@ -619,6 +602,7 @@ function _M.issue(ctx, opts)
         html = render_captcha(id, back, build_captcha_svg(data1), opts.error)
     end
 
+    if opts.on_issue then opts.on_issue(created) end
     send_page(html, 403)
     return true, created
 end
@@ -714,19 +698,13 @@ function _M.handle_verify(ctx)
         send_page(render_message("请求无效", "验证请求必须使用 POST 方法。", "/"), 405)
     end
 
-    ngx.req.read_body()
-    local body = ngx.req.get_body_data()
-    if not body then
-        local body_file = ngx.req.get_body_file()
-        if body_file then
-            local f = io.open(body_file, "rb")
-            if f then
-                body = f:read("*a")
-                f:close()
-            end
-        end
+    local rate_dict = shared()
+    local attempts = rate_dict and rate_dict:incr('chalverify:' .. tostring(ctx.ip), 1, 0, 10)
+    if not attempts or attempts > 20 then
+        send_page(render_message('请求过于频繁', '请稍后重试。', '/'), 429)
     end
-    if not body or #body > 4096 then
+    local body = require('request').readBody(4096)
+    if not body then
         send_page(render_message("请求无效", "验证请求内容异常，请重新访问。", "/"), 403)
     end
 
@@ -740,7 +718,10 @@ function _M.handle_verify(ctx)
 
     local dict = shared()
     local key = type(id) == "string" and id:match("^[a-f0-9]+$") and (CHAL_PREFIX .. id) or nil
-    local raw = key and dict and dict:get(key)
+    if dict and dict:get('block:' .. tostring(ctx.ip)) then
+        send_page(render_message('访问已限制', '请稍后重试。', '/'), 403)
+    end
+    local raw = key and #id == 32 and dict and dict:get(key)
     local chal = parse_challenge(raw)
 
     if not chal or chal.ip ~= tostring(ctx.ip or "") then
@@ -783,7 +764,8 @@ function _M.handle_verify(ctx)
     local ip_key = tostring(ctx.ip or "unknown")
     dict:delete(CC_COUNTER_PREFIX .. ip_key)
     dict:delete(BEH_COUNTER_PREFIX .. ip_key)
-    dict:delete("cc:" .. ip_key)
+    dict:delete('ccw:' .. ip_key)
+    dict:delete('ccpw:' .. ip_key)
     dict:delete("beh:" .. ip_key)
     dict:delete("behc:" .. ip_key)
     ctx.count:addChallengeCount("passed", chal.kind)

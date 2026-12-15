@@ -120,8 +120,10 @@ POST   /api/save-file                # 保存文件
 http://localhost:9520/
 ```
 
-### 默认登录
-根据后端配置的用户名密码登录
+### 管理员登录配置
+没有默认密码，未配置哈希时登录禁用。运行 `python3 tools/hash_admin_password.py`，将输出的 `admin_password_hash` 写入 `conf.d/waf.conf`，然后通过运维方式启动/重载 Nginx。认证需要 `lua-resty-openssl`；密码哈希和配置文件应限制读取权限。
+
+后台默认仅监听 `127.0.0.1:9520`。远程访问请通过 SSH 隧道或具备 TLS、访问控制的反向代理，不要直接公开管理端口。详见项目根目录 `SECURITY.md`。
 
 ### 开发调试
 1. 打开浏览器开发者工具

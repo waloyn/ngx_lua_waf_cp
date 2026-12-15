@@ -93,6 +93,24 @@ local function getPeriodDates(p, now_ts, baseLogsPath)
     return dates, filter_hour, period_label
 end
 
+-- Read bounded tails, discard a partial first line, and limit decode work.
+local function logLines(file, budget)
+    local size = file:seek('end')
+    if not size then return function() end, 0 end
+    local start = math.max(0, size - math.min(262144, budget))
+    file:seek('set', start)
+    local data = file:read(math.min(262144, budget)) or ''
+    if start > 0 then data = data:match('^[^\n]*\n(.*)$') or '' end
+    local iter = (data .. '\n'):gmatch('([^\n]*)\n')
+    return function()
+        while true do
+            local line = iter()
+            if not line then return nil end
+            if #line <= 65536 then return line end
+        end
+    end, #data
+end
+
 -- 扫描指定日期列表的WAF攻击日志文件，深度聚合安全态势指标与明细
 local function scanPeriodLogs(dates, filter_hour, baseLogsPath)
     local log_records = {}
@@ -113,18 +131,25 @@ local function scanPeriodLogs(dates, filter_hour, baseLogsPath)
     local log_domains = {}
     local first_vuln = nil
     local last_attack = nil
+    local budget, opened = 4194304, 0
 
     for _, date_str in ipairs(dates) do
+        if budget <= 0 or opened >= 64 then break end
         local day_dir = baseLogsPath .. "/" .. date_str
         local files = localFile.getFiles(day_dir)
         if files and #files > 0 then
             for _, fn in ipairs(files) do
+                if budget <= 0 or opened >= 64 then break end
                 if fn:match("%.log$") then
                     local fh = io.open(day_dir .. "/" .. fn, "r")
                     if fh then
-                        for line in fh:lines() do
+                        opened = opened + 1
+                        local lines, bytes = logLines(fh, budget)
+                        budget = budget - bytes
+                        for line in lines do
+                            if #log_records >= 10000 then budget = 0;break end
                             local item = cjson.decode(line)
-                            if item and item.attack_type then
+                            if type(item) == 'table' and type(item.attack_type) == 'string' then
                                 local req_time = item.request_time or ""
                                 local h = tonumber(req_time:match("%s(%d%d):")) or 0
                                 if not filter_hour or h == filter_hour then
@@ -198,6 +223,7 @@ local function scanPeriodLogs(dates, filter_hour, baseLogsPath)
 
     return {
         records = log_records,
+        sampled = true, -- bounded tails, not a claim of complete historical aggregation
         vuln_count = log_vuln_count,
         cc_count = log_cc_count,
         type_counts = log_type_counts,
@@ -236,31 +262,8 @@ end
 
 -- 在空环境沙箱中预校验规则 Lua 源码（防 RCE 注入与语法损坏）
 local function validateRuleCode(code)
-    if type(code) ~= "string" or #code == 0 or #code > 262144 then
-        return false, "Invalid rule content size"
-    end
-    local fn, err = loadstring(code, "rule_sandbox")
-    if not fn then
-        return false, "Lua syntax error: " .. tostring(err)
-    end
-    if setfenv then
-        setfenv(fn, {})
-    end
-    local ok, res = pcall(fn)
-    if not ok or type(res) ~= "table" or type(res.rules) ~= "table" then
-        return false, "Rule must return a table containing a 'rules' list"
-    end
-    for idx, item in ipairs(res.rules) do
-        if type(item) ~= "table" or type(item.pattern) ~= "string" then
-            return false, "Invalid rule item at index " .. idx
-        end
-        local trimmed = item.pattern:match("^%s*(.-)%s*$")
-        local _, re_err = ngx.re.match("", trimmed, "isjo")
-        if re_err then
-            return false, "Invalid regex at index " .. idx .. ": " .. tostring(re_err)
-        end
-    end
-    return true
+    local data, err = require('rule_loader').parse(code)
+    return data ~= nil, err
 end
 
 -- 内部辅助：合并一条统计计数至 stats 结构（统一操作系统 unknown/Unknown 大小写并累加）
@@ -486,12 +489,7 @@ local function finalizeStats(stats, ip_counts, attacker_ip_counts, vuln_ip_count
         total_detected_attacks = stats.blocked_requests
     end
 
-    if stats.blocked_requests < total_detected_attacks then
-        stats.blocked_requests = total_detected_attacks
-    end
-    if stats.total_requests < stats.blocked_requests then
-        stats.total_requests = stats.blocked_requests
-    end
+    -- Detection, challenge and denial are different events. Never invent blocked requests.
 
     if stats.total_requests > 0 then
         stats.block_rate = string.format("%.2f%%", (stats.blocked_requests / stats.total_requests) * 100)
@@ -903,84 +901,40 @@ end
 
 -- 重载WAF配置
 function _M.reloadConfig()
-    local success = true
-    local message = "配置重载成功"
-
-    local ok, err = pcall(function()
-        -- 清理规则模块缓存（同时清理 short name 与 rules. 前缀名，确保 load_rules 读取最新磁盘内容）
-        local rulesPath = CURRENT_PATH .. "rules/"
-        local files = localFile.getFiles(rulesPath)
-        for _, file in ipairs(files) do
-            local rule = file:match("^([%w_]+)%.lua$")
-            if rule then
-                package.loaded[rule] = nil
-                package.loaded["rules." .. rule] = nil
-            end
-        end
-
-        -- 重新执行当前 Worker 的配置与规则加载函数（不调用 flush_all 以保留已封禁攻击者状态）
-        if load_config then load_config() end
-        if load_ips then load_ips() end
-        if load_hosts then load_hosts() end
-        if load_rules then load_rules() end
-        if load_debug then load_debug() end
-
-        -- 尝试通知 Nginx Master 重载（同步所有 Worker 进程）
-        local prefix = ngx.config.prefix()
-        local is_windows = package.config:sub(1, 1) == "\\"
-        local reload_cmd
-        if is_windows and prefix then
-            local win_prefix = prefix:gsub("/", "\\"):gsub("\\+$", "")
-            reload_cmd = 'cd /d "' .. win_prefix .. '" && nginx -s reload'
-        else
-            reload_cmd = "nginx -s reload"
-        end
-        local reload_res = os.execute(reload_cmd)
-        if not (reload_res == true or reload_res == 0) then
-            ngx.log(ngx.WARN, "nginx -s reload returned non-zero (in-process config reloaded): ", tostring(reload_res))
-        end
+    if not reload_waf_transaction or not notify_config_changed then return false, '配置加载器不可用' end
+    local store = require 'file_store'
+    return store.withLock(CURRENT_PATH .. 'reload', function()
+        local snapshot = snapshot_waf_state()
+        local ok, err = reload_waf_transaction()
+        if not ok then return false, '配置重载失败: ' .. tostring(err) end
+        local notified, notify_err = notify_config_changed()
+        if not notified then restore_waf_state(snapshot);return false, '版本广播失败: ' .. tostring(notify_err) end
+        return true, '配置已验证并广播，各 worker 下一次请求应用新版本（无需 master 重载）'
     end)
-
-    if not ok then
-        success = false
-        message = "配置重载失败: " .. (err or "未知错误")
-        ngx.log(ngx.ERR, "Failed to reload WAF config: ", err)
-    end
-
-    return success, message
 end
 
--- 添加IP到黑名单
-function _M.addToBlackList(ip)
-    if type(ip) ~= "string" or ip:find("[\r\n]") then
-        return false
-    end
-    local file = io.open(CURRENT_PATH .. "conf.d/blackIp", "a")
-    if file then
-        file:write(ip .. "\n")
-        file:close()
-        signalListsChanged()
-        return true
-    end
-    return false
-end
-
--- 从黑名单移除IP
-function _M.removeFromBlackList(ip)
-    local blacklist = _M.getBlackList()
-    local file = io.open(CURRENT_PATH .. "conf.d/blackIp", "w")
-    if file then
-        for _, v in ipairs(blacklist) do
-            if v ~= ip then
-                file:write(v .. "\n")
-            end
+local function updateList(name, ip, remove)
+    if type(ip) ~= 'string' or not (ipUtil.isValidIP(ip) or ipUtil.parseCidrRange(ip)) then return false end
+    local store, path = require('file_store'), CURRENT_PATH .. 'conf.d/' .. name
+    return store.withLock(path, function()
+        local f = io.open(path, 'r')
+        if not f then return false end
+        local lines, found = {}, false
+        for line in f:lines() do
+            local value = line:match('^%s*(.-)%s*$')
+            if value == ip then found = true end
+            if not remove or value ~= ip then lines[#lines+1] = line end
         end
-        file:close()
-        signalListsChanged()
-        return true
-    end
-    return false
+        f:close()
+        if not remove and not found then lines[#lines+1] = ip end
+        local ok = store.write(path, table.concat(lines, '\n') .. '\n')
+        if ok then signalListsChanged() end
+        return ok
+    end)
 end
+
+function _M.addToBlackList(ip) return updateList('blackIp', ip, false) end
+function _M.removeFromBlackList(ip) return updateList('blackIp', ip, true) end
 
 -- 获取IP白名单
 function _M.getWhiteList()
@@ -998,37 +952,8 @@ function _M.getWhiteList()
     return whitelist
 end
 
--- 添加IP到白名单
-function _M.addToWhiteList(ip)
-    if type(ip) ~= "string" or ip:find("[\r\n]") then
-        return false
-    end
-    local file = io.open(CURRENT_PATH .. "conf.d/whiteIp", "a")
-    if file then
-        file:write(ip .. "\n")
-        file:close()
-        signalListsChanged()
-        return true
-    end
-    return false
-end
-
--- 从白名单移除IP
-function _M.removeFromWhiteList(ip)
-    local whitelist = _M.getWhiteList()
-    local file = io.open(CURRENT_PATH .. "conf.d/whiteIp", "w")
-    if file then
-        for _, v in ipairs(whitelist) do
-            if v ~= ip then
-                file:write(v .. "\n")
-            end
-        end
-        file:close()
-        signalListsChanged()
-        return true
-    end
-    return false
-end
+function _M.addToWhiteList(ip) return updateList('whiteIp', ip, false) end
+function _M.removeFromWhiteList(ip) return updateList('whiteIp', ip, true) end
 
 -- 获取规则配置
 function _M.getRules()
@@ -1041,11 +966,8 @@ function _M.getRules()
             local ruleName = file:match("^([a-zA-Z0-9_]+)%.lua$")
             if ruleName then
                 -- 安全地加载规则模块
-                local ok, ruleModule = pcall(require, "rules." .. ruleName)
-                if not ok or type(ruleModule) ~= "table" then
-                    ok, ruleModule = pcall(require, ruleName)
-                end
-                if ok and type(ruleModule) == "table" then
+                local ruleModule = require('rule_loader').read(rulesPath .. file)
+                if ruleModule then
                     local configKey = "exp_" .. ruleName
                     local enabled = WAF_CONFIG and WAF_CONFIG[configKey] ~= "off"
 
@@ -1093,13 +1015,9 @@ function _M.updateRule(ruleFile, ruleContent)
         ngx.log(ngx.ERR, "Rejected unsafe or invalid rule content for ", ruleFile, ": ", err)
         return false
     end
-    local file = io.open(CURRENT_PATH .. "rules/" .. ruleFile, "w")
-    if file then
-        file:write(ruleContent)
-        file:close()
-        return true
-    end
-    return false
+    local store = require 'file_store'
+    local path = CURRENT_PATH .. 'rules/' .. ruleFile
+    return store.withLock(path, function() return store.write(path, ruleContent) end)
 end
 
 -- 读取配置文件
@@ -1127,63 +1045,25 @@ end
 
 -- 更新规则状态
 function _M.switchRule(ruleFile, enabled)
-    if not isValidRuleFile(ruleFile) then
-        ngx.log(ngx.ERR, "Invalid rule file name: ", tostring(ruleFile))
-        return false
-    end
-    local ruleName = ruleFile:match("^([a-zA-Z0-9_]+)%.lua$")
-    if not ruleName then
-        ngx.log(ngx.ERR, "Invalid rule file name: ", ruleFile)
-        return false
-    end
-
-    ngx.log(ngx.INFO, "Switching rule: ", ruleName, " to ", enabled and "on" or "off")
-
-    -- 读取waf.conf文件
-    local wafConfPath = CURRENT_PATH .. "conf.d/waf.conf"
-    local file = io.open(wafConfPath, "r")
-    if not file then
-        ngx.log(ngx.ERR, "Failed to open waf.conf for reading")
-        return false
-    end
-
-    local content = file:read("*a")
-    file:close()
-
-    -- 构建查找的规则配置项
-    local ruleKey = "exp_" .. ruleName
-    local newValue = enabled and "\"on\"" or "\"off\""
-
-    -- 替换规则状态
-    local pattern = "(" .. ruleKey .. ")%s*=%s*[\"']?[^\"'\r\n]*[\"']?"
-    local count = 0
-    local newContent = string.gsub(content, pattern, function()
-        count = count + 1
-        return ruleKey .. " = " .. newValue
+    if not isValidRuleFile(ruleFile) or type(enabled) ~= 'boolean' then return false end
+    local key = 'exp_' .. ruleFile:match('^([%w_]+)%.lua$')
+    local store, path = require('file_store'), CURRENT_PATH .. 'conf.d/waf.conf'
+    return store.withLock(path, function()
+        local f = io.open(path, 'r')
+        if not f then return false end
+        local lines, found = {}, false
+        for line in f:lines() do
+            if line:match('^%s*([%w_]+)%s*=') == key then
+                line = key .. ' = "' .. (enabled and 'on' or 'off') .. '"'
+                found = true
+            end
+            lines[#lines+1] = line
+        end
+        f:close()
+        if not found then lines[#lines+1] = key .. ' = "' .. (enabled and 'on' or 'off') .. '"' end
+        -- No worker-local half-apply: administrator calls reload-config after saving.
+        return store.write(path, table.concat(lines, '\n') .. '\n')
     end)
-
-    if count == 0 then
-        ngx.log(ngx.WARN, "Config key not found: ", ruleKey, ", appending to file")
-        newContent = content .. "\n" .. ruleKey .. " = " .. newValue .. "\n"
-    else
-        ngx.log(ngx.INFO, "Updated ", count, " occurrence(s) of ", ruleKey)
-    end
-
-    -- 写回文件
-    file = io.open(wafConfPath, "w")
-    if not file then
-        ngx.log(ngx.ERR, "Failed to open waf.conf for writing")
-        return false
-    end
-
-    file:write(newContent)
-    file:close()
-
-    if WAF_CONFIG then
-        WAF_CONFIG[ruleKey] = enabled and "on" or "off"
-    end
-
-    return true
 end
 
 -- 保存配置文件
@@ -1200,17 +1080,12 @@ function _M.saveFile(fileName, content)
         return false
     end
 
-    local file = io.open(CURRENT_PATH .. "conf.d/" .. fileName, "w")
-    if file then
-        file:write(content)
-        file:close()
-        -- IP 黑白名单 / Host 白名单保存后广播热更新，所有 worker 下一次请求即生效；waf.conf 仍需重载
-        if HOT_RELOAD_FILES[fileName] then
-            signalListsChanged()
-        end
-        return true
-    end
-    return false
+    local store, path = require('file_store'), CURRENT_PATH .. 'conf.d/' .. fileName
+    return store.withLock(path, function()
+        local ok = store.write(path, content)
+        if ok and HOT_RELOAD_FILES[fileName] then signalListsChanged() end
+        return ok
+    end)
 end
 
 -- 获取系统日志（校验日期格式、复用 sanitizeHost 清洗域名，并倒序返回最新 limit 条记录）
@@ -1243,13 +1118,19 @@ function _M.getLogs(host, date, limit)
     end
 
     local all_records = {}
+    local budget, opened = 4194304, 0
     for _, logFilePath in ipairs(files_to_read) do
+        if budget <= 0 or opened >= 64 then break end
         local file = io.open(logFilePath, "r")
         if file then
-            for line in file:lines() do
+            opened = opened + 1
+            local lines, bytes = logLines(file, budget)
+            budget = budget - bytes
+            for line in lines do
+                if #all_records >= 10000 then budget = 0;break end
                 if line ~= "" then
                     local ok, logData = pcall(cjson.decode, line)
-                    if ok and logData then
+                    if ok and type(logData) == 'table' then
                         if logData.ip then
                             logData.ip_location = ipUtil.getIPLocation(logData.ip)
                         end

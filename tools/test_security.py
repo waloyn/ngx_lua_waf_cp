@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Offline security regressions: LuaJIT 2.1 + system PCRE2, not native OpenResty.
+Run: python3 -m venv /tmp/waf-tests; /tmp/waf-tests/bin/pip install lupa
+     /tmp/waf-tests/bin/python tools/test_security.py
+No business files are changed. Test writes use a TemporaryDirectory.
+"""
+import ctypes as C
+import ctypes.util
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+from lupa.luajit21 import LuaRuntime
+
+ROOT = Path(__file__).resolve().parents[1]
+os.environ['WAF_ROOT'] = str(ROOT) + '/'
+L = LuaRuntime(unpack_returned_tuples=True, encoding=None)
+def execute(code): return L.execute(code.encode('utf-8'))
+def table(value):
+    if isinstance(value, dict): return L.table_from({str(k).encode(): table(v) for k,v in value.items()})
+    if isinstance(value, list): return L.table_from([table(v) for v in value])
+    if isinstance(value, str): return value.encode()
+    if value is None: return L.globals().NULL
+    return value
+p = C.CDLL(ctypes.util.find_library('pcre2-8'))
+p.pcre2_compile_8.argtypes = [C.c_char_p,C.c_size_t,C.c_uint32,C.POINTER(C.c_int),C.POINTER(C.c_size_t),C.c_void_p]
+p.pcre2_compile_8.restype = C.c_void_p
+p.pcre2_match_data_create_from_pattern_8.argtypes = [C.c_void_p,C.c_void_p]
+p.pcre2_match_data_create_from_pattern_8.restype = C.c_void_p
+p.pcre2_match_8.argtypes = [C.c_void_p,C.c_char_p,C.c_size_t,C.c_size_t,C.c_uint32,C.c_void_p,C.c_void_p]
+p.pcre2_match_8.restype = C.c_int
+p.pcre2_code_free_8.argtypes = [C.c_void_p]
+p.pcre2_match_data_free_8.argtypes = [C.c_void_p]
+compiled = {}
+def match(s, pattern, options=b''):
+    code = compiled.get(pattern)
+    if not code:
+        err=C.c_int(); offset=C.c_size_t()
+        code=p.pcre2_compile_8(pattern,len(pattern),8|32,C.byref(err),C.byref(offset),None)
+        if not code: return None, b'PCRE2 compile error '+str(err.value).encode()
+        compiled[pattern]=code
+    data=p.pcre2_match_data_create_from_pattern_8(code,None)
+    result=p.pcre2_match_8(code,s,len(s),0,0,data,None)
+    p.pcre2_match_data_free_8(data)
+    return (L.table(),None) if result>=0 else (None,None if result==-1 else b'PCRE2 match error')
+def gsub(s, pattern, callback, options=b''):
+    def replace(m):
+        t=L.table();t[0]=m.group(0)
+        for i,v in enumerate(m.groups(),1): t[i]=v
+        return callback(t)
+    out,n=re.subn(pattern,replace,s)
+    return out,n,None
+
+def json_decode(s):
+    try: return table(json.loads(s)),None
+    except (ValueError,UnicodeError,RecursionError) as e: return None,str(e).encode()
+L.globals().ROOT = str(ROOT).encode()+b'/'
+L.globals().py_match = match
+L.globals().py_gsub = gsub
+L.globals().py_decode = lambda s: re.sub(rb'%([0-9a-fA-F]{2})',lambda m:bytes([int(m.group(1),16)]),s).replace(b'+',b' ')
+L.globals().py_md5 = lambda s: hashlib.md5(s).hexdigest().encode()
+L.globals().py_hmac = lambda key,s: hmac.digest(key,s,'sha1')
+L.globals().py_json = json_decode
+L.globals().py_kdf = lambda options: hashlib.pbkdf2_hmac('sha256',options[b'pass'],options[b'salt'],int(options[b'pbkdf2_iter']),32)
+execute('''
+package.path=ROOT..'?.lua;'..ROOT..'utils/?.lua;'..ROOT..'tools/?.lua;'..package.path
+clock=1000;NULL={}
+function dict_new()
+ local d={s={},ttl={},fail=false}
+ function d:get(k) if self.ttl[k] and clock>=self.ttl[k] then self.s[k]=nil;self.ttl[k]=nil end;return self.s[k] end
+ function d:set(k,v,t) if self.fail then return nil,'no memory' end;self.s[k]=v;self.ttl[k]=t and t>0 and clock+t or nil;return true end
+ function d:add(k,v,t) if self:get(k)~=nil then return nil,'exists' end;return self:set(k,v,t) end
+ function d:incr(k,n,init,t) if self.fail then return nil,'no memory' end;local v=self:get(k);if v==nil then if init==nil then return nil,'not found' end;v=init;self:set(k,v,t) end;self.s[k]=v+n;return v+n end
+ function d:expire(k,t) if self:get(k)==nil then return nil,'not found' end;self.ttl[k]=clock+t;return true end
+ function d:delete(k) self.s[k]=nil;self.ttl[k]=nil end
+ function d:get_keys() local t={};for k in pairs(self.s) do t[#t+1]=k end;return t end
+ d.safe_set=d.set;d.safe_add=d.add
+ return d
+end
+function reset()
+ clock=1000;headers={};method='GET';body='';post={};encoded=nil;page=nil
+ ngx.shared={nova_waf=dict_new(),nova_waf_keys=dict_new(),nova_waf_count=dict_new(),dict_locks=dict_new(),sessions=dict_new()}
+ ngx.var={remote_addr='203.0.113.9',request_uri='/',uri='/',host='app.example',server_name='app.example',scheme='http',request_id='test',server_protocol='HTTP/1.1'}
+ WAF_CONFIG={statistics='off',mode='protection',cc_defence='on',cc_limit=100,cc_seconds=30,cc_challenge='off',behavior_defence='off',trust_proxy='off',possibly_count=1}
+ CURRENT_PATH=ROOT;WHITE_IP_SET={};BLACK_IP_SET={};WHITE_HOST_SET={};WHITE_CIDRS={};BLACK_CIDRS={};RULE_FILES={}
+end
+ngx={req={get_headers=function()return headers end,get_method=function()return method end,read_body=function()end,
+ get_body_data=function()return body end,get_body_file=function()return body_file end,get_post_args=function()return post end,
+ get_uri_args=function()return query or {} end},
+ re={match=function(...)return py_match(...)end,gsub=function(...)return py_gsub(...)end},
+ now=function()return clock end,time=function()return clock end,md5=function(s)return py_md5(s)end,hmac_sha1=function(...)return py_hmac(...)end,
+ worker={pid=function()return 1 end},config={prefix=function()return ROOT end},get_phase=function()return 'init' end,
+ log=function()end,header={},say=function(s)page=s end,exit=function(c)error({exit=c},0)end,redirect=function(u,c)error({redirect=u,status=c},0)end,
+ timer={at=function()return true end},today=function()return '2026-12-15' end,localtime=function()return '2026-12-15 12:00:00' end,HTTP_FORBIDDEN=403,HTTP_NOT_FOUND=404}
+ngx.unescape_uri=function(s)return py_decode(s)end
+ngx.re.find=function(s,p,o)local m,e=ngx.re.match(s,p,o);if m then return 1,1 end;return nil,nil,e end
+package.preload['cjson.safe']=function()return {null=NULL,encode=function(v)encoded=v;return '{}' end,decode=function(s)return py_json(s)end}end
+package.preload['resty.openssl.kdf']=function()return {PBKDF2=1,derive=function(o)return py_kdf(o)end}end
+reset()
+require('localFile').ensureDirExists=function()return true end
+''')
+passed=0
+failed=[]
+def test(name, code):
+    global passed
+    try:
+        execute('reset();body_file=nil;query={};'+code)
+        passed+=1;print('[PASS]',name)
+    except Exception as e:
+        failed.append(name);print('[FAIL]',name,str(e))
+
+test('P0 rejects dictionary-key session confusion', "local a=require'auth';ngx.shared.sessions:set('login_fail:203.0.113.9',1,300);ngx.var.cookie_session_id='login_fail:203.0.113.9';assert(not a.validateSession());ngx.var.cookie_session_id=string.rep('a',64);ngx.shared.sessions:set('session:'..ngx.var.cookie_session_id,1,300);assert(not a.validateSession())")
+test('P0 default password disabled',"assert(require'auth'.authenticate('admin','admin')==nil)")
+salt=b'0123456789abcdef'; rounds=100000; password=b'a-secure-test-password'
+hash_value=f'pbkdf2-sha256${rounds}${salt.hex()}${hashlib.pbkdf2_hmac("sha256",password,salt,rounds).hex()}'.encode()
+L.globals().TEST_HASH=hash_value
+test('P0 valid hash login, CSRF, logout and memory failure',"WAF_CONFIG.admin_password_hash=TEST_HASH;local a=require'auth';local id,csrf=a.authenticate('admin','a-secure-test-password');assert(id and #id==64);ngx.var.cookie_session_id=id;assert(a.validateSession());headers['x-csrf-token']=csrf;assert(a.validateCsrf());headers['x-csrf-token']='bad';assert(not a.validateCsrf());a.logout(id);assert(not a.validateSession());ngx.shared.sessions.fail=true;assert(a.authenticate('admin','a-secure-test-password')==nil)")
+test('P0 login failure cannot read protected config',"local r=require'router';method='POST';body='{\"username\":\"admin\",\"password\":\"wrong\"}';ngx.var.uri='/api/login';pcall(r.handle);assert(encoded.code==401);ngx.var.cookie_session_id='login_fail:'..ngx.var.remote_addr;method='GET';ngx.var.uri='/api/read-file';query={file='waf.conf'};pcall(r.handle);assert(encoded.code==401)")
+test('P1 low-rate CC never accumulates across windows',"local w=require'waf':new();for i=1,600 do clock=1000+i;assert(not w:isCCAttack(false)) end")
+test('P1 burst CC expires at window boundary',"local w=require'waf':new();for i=1,100 do assert(not w:isCCAttack(false)) end;assert(w:isCCAttack(false));clock=1030;assert(not w:isCCAttack(false));ngx.shared.nova_waf.fail=true;assert(w:isCCAttack(false))")
+test('P1 challenge-passed CC uses independent fixed window',"local w=require'waf':new();for i=1,600 do assert(not w:isCCAttack(true)) end;assert(w:isCCAttack(true));clock=1030;assert(not w:isCCAttack(true))")
+test('P1 quoted filename text remains ordinary form field',r'''local d=require'decoder';local b='--B\r\nContent-Disposition: form-data; name="filename=x"\r\n\r\n<script>alert(1)</script>\r\n--B--\r\n';local visible,files=d.multipart(b,'multipart/form-data; boundary=B');assert(visible and visible:find('<script>',1,true) and #files==0)''')
+test('P1 multipart quoted parameters and separate file scan',r'''local d=require'decoder';local b='--B\r\nContent-Disposition: form-data; name="f"; FILENAME="image;safe.jpg"\r\nContent-Type: image/jpeg\r\n\r\n<?php eval(1); ?>\r\n--B--\r\n';local visible,files=d.multipart(b,'multipart/form-data; BOUNDARY="B"');assert(visible and #files==1 and files[1]:find('<?php',1,true));local raw=assert(require'rule_loader'.read(ROOT..'rules/upload.lua'));RULE_FILES.upload={name=raw.name,positions={'body'},rules=raw.rules};body=b;method='POST';ngx.var.content_type='multipart/form-data; boundary=B';local ok,e=pcall(function()require'waf':new():attack()end);assert(not ok and e.exit==403)''')
+test('P1 multipart filename whitespace cannot hide extension',r'''local b='--B\r\nContent-Disposition: form-data; name="f"; filename = "evil.php"\r\n\r\nplain\r\n--B--\r\n';local raw=assert(require'rule_loader'.read(ROOT..'rules/upload.lua'));RULE_FILES.upload={name=raw.name,positions={'body'},rules=raw.rules};body=b;method='POST';ngx.var.content_type='multipart/form-data; boundary=B';local ok,e=pcall(function()require'waf':new():attack()end);assert(not ok and e.exit==403)''')
+test('P1 malformed/duplicate multipart fails closed',r'''local d=require'decoder';local b='--B\r\nContent-Disposition: form-data; name="f"; filename="a"; filename="b"\r\n\r\nx\r\n--B--\r\n';assert(d.multipart(b,'multipart/form-data; boundary=B')==nil);assert(d.multipart('bad','multipart/form-data; boundary=B')==nil)''')
+test('P1 oversized file is not silently truncated',r'''local d=require'decoder';local b='--B\r\nContent-Disposition: form-data; name="f"; filename="a"\r\n\r\n12345\r\n--B--\r\n';assert(d.multipart(b,'multipart/form-data; boundary=B',4)==nil)''')
+test('P1 JSON Unicode escapes reach XSS detection',r'''body='{"value":"\\u003cscript\\u003ealert(1)\\u003c/script\\u003e"}';method='POST';ngx.var.content_type='application/json';local raw=assert(require'rule_loader'.read(ROOT..'rules/xss.lua'));RULE_FILES.xss={name=raw.name,positions={'body'},rules=raw.rules};local ok,e=pcall(function()require'waf':new():attack()end);assert(not ok and e.exit==403)''')
+test('P1 JSON complexity is bounded',"local s=string.rep('[',18)..'0'..string.rep(']',18);assert(require'decoder'.json_values(s)==nil);assert(require'decoder'.json_values('{bad')==nil)")
+test('P1 untrusted CDN and private peers cannot forge IP',"local i=require'ip';WAF_CONFIG.cdn_mode='on';WAF_CONFIG.cdn_header='CF-Connecting-IP';ngx.var.http_cf_connecting_ip='127.0.0.1';assert(i.getClientIP()=='203.0.113.9');WAF_CONFIG.cdn_ips='203.0.113.0/24';assert(i.getClientIP()=='127.0.0.1');ngx.var.remote_addr='10.0.0.1';assert(i.getClientIP()=='10.0.0.1')")
+test('P1 provider selection rejects foreign CDN header',"local i=require'ip';WAF_CONFIG.cdn_mode='on';WAF_CONFIG.cdn_ips='203.0.113.0/24';WAF_CONFIG.cdn_header='CF-Connecting-IP';ngx.var.http_ali_cdn_real_ip='127.0.0.1';assert(i.getClientIP()=='203.0.113.9')")
+test('P1 XFF strips trusted peers from right',"local i=require'ip';WAF_CONFIG.trust_proxy='on';WAF_CONFIG.proxy_ips='10.0.0.0/8';ngx.var.remote_addr='10.0.0.1';ngx.var.http_x_forwarded_for='127.0.0.1, 198.51.100.9, 10.0.0.2';assert(i.getClientIP()=='198.51.100.9');ngx.var.remote_addr='203.0.113.9';assert(i.getClientIP()=='203.0.113.9')")
+test('P1 Host never bypasses WAF',"WHITE_HOST_SET['trusted.example']=true;headers.host='trusted.example';local w=require'waf':new();assert(not w:isWhiteHost() and w.host=='app.example')")
+test('P1 all shipped rules load as pure data',"local n=0;for file in io.popen('ls -1 '..ROOT..'rules'):lines() do local r,e=require'rule_loader'.read(ROOT..'rules/'..file);assert(r,file..': '..tostring(e));n=n+#r.rules end;assert(n==201)")
+test('P1 rule loader rejects executable code, loops, bytecode',"local r=require'rule_loader';assert(r.parse('if os then REVIEW_MARKER=true end return {rules={}}')==nil);assert(r.parse('while true do end')==nil);assert(r.parse(string.dump(function()return {} end))==nil);assert(REVIEW_MARKER==nil)")
+test('P1 rule loader rejects invalid schema and regex',"local r=require'rule_loader';assert(r.parse('return {position=\"bad\",rules={}}')==nil);assert(r.parse('return {position=\"uri\",rules={{pattern=\"[\",name=\"bad\"}}}')==nil)")
+test('P1 logger cache has bounded host cardinality',"package.loaded.logger=nil;WAF_CONFIG.log_max_hosts=4;local l=require'logger';local unique={};for i=1,1000 do unique[l:new('host'..i)]=true end;local n=0;for _ in pairs(unique)do n=n+1 end;assert(n<=5);local instance=l:new('x');assert(next(instance.buffer_data)==nil);assert(instance:log(string.rep('x',65537))==false)")
+test('P1 logs redact credentials and request bodies',"headers={cookie='session-secret',authorization='Bearer secret',['x-api-key']='secret',accept='text/html'};body='password=secret';local w=require'waf':new();w:recordRequest('XSS',body);assert(encoded.request_data=='' and encoded.headers.cookie==nil and encoded.headers.authorization==nil and encoded.headers['x-api-key']==nil)")
+test('P2 Content-Length and chunked reads are bounded',"local r=require'request';ngx.var.content_length='5';body='12345';assert(r.readBody(4)==nil);ngx.var.content_length=nil;assert(r.readBody(4)==nil);assert(r.readBody(5)=='12345')")
+test('P2 challenge denial is counted before terminating exit',"WAF_CONFIG.cc_challenge='js';headers.accept='text/html';local w=require'waf':new();local denied,attacks=0,0;w.count={addChallengeCount=function()end,addReqDenyCount=function()denied=denied+1 end,addAttackCount=function()attacks=attacks+1 end};local ok,e=pcall(function()w:handleCC('cc','limit')end);assert(not ok and e.exit==403 and denied==1 and attacks==1)")
+test('P2 non-navigation CC denial is counted once',"local w=require'waf':new();local denied=0;w.count={addReqDenyCount=function()denied=denied+1 end,addAttackCount=function()end};local ok,e=pcall(function()w:handleCC('cc','limit')end);assert(not ok and e.exit==429 and denied==1)")
+test('P2 classification ignores URI and distinguishes NoSQL',"local c=require'count';local _,key,_,cc=c.classifyAttack('XSS - Script Tag Injection','/account');assert(key=='xss' and not cc);_,key=c.classifyAttack('NoSQL Injection','/');assert(key=='nosql')")
+test('P2 active session is refreshed before response exit',"WAF_CONFIG.admin_password_hash=TEST_HASH;local a=require'auth';local id=a.authenticate('admin','a-secure-test-password');ngx.var.cookie_session_id=id;clock=4500;ngx.var.uri='/api/read-file';query={file='waf.conf'};pcall(require'router'.handle);assert(encoded.code==200);clock=5000;assert(a.validateSession())")
+test('P2 decoding boundary and binary string equality',r'''local d=require'decoder';assert(d.unescape('hello',1)=='hello');assert(d.unescape('%3c',1)=='<');assert(d.unescape('%253c',1)==nil);assert(d.unescape('a\0\255',1)=='a\0\255');assert(d.unescape('hello',0)==nil)''')
+test('P2 monitor detects without denial or exit',"WAF_CONFIG.mode='monitor';WAF_CONFIG.statistics='on';WAF_CONFIG.cc_defence='off';body='UNION SELECT';method='POST';local r=assert(require'rule_loader'.read(ROOT..'rules/sqli.lua'));RULE_FILES.sqli={name=r.name,positions={'body'},rules=r.rules};require'waf':new():process();assert((ngx.shared.nova_waf_count:get('count_attack_vuln_total') or 0)>0);assert((ngx.shared.nova_waf_count:get('count_reqDenyCount') or 0)==0)")
+test('P2 failed body read does not silently become empty',"body=nil;body_file='/tmp/nonexistent-waf-body-file';local b,e=require'request'.readBody(4);assert(b==nil and e)")
+# Init in the isolated VM; directory creation is stubbed, but configuration/rules use real files.
+execute("dofile(ROOT..'init.lua')")
+test('P2 failed list reload retains old state',"BLACK_IP_SET['203.0.113.9']=true;CURRENT_PATH='/tmp/nonexistent-waf-directory/';ngx.shared.nova_waf:set(WAF_LISTS_VERSION_KEY,1);ensure_lists_fresh();assert(BLACK_IP_SET['203.0.113.9'])")
+test('P2 failed configuration transaction rolls back',"local before=WAF_CONFIG;CURRENT_PATH='/tmp/nonexistent-waf-directory/';local ok=reload_waf_transaction();assert(not ok and WAF_CONFIG==before)")
+test('P2 config reload broadcasts without executing a shell',"local original=os.execute;os.execute=function()error('shell must not run')end;local ok,err=require'api'.reloadConfig();os.execute=original;assert(ok,err);assert(ngx.shared.nova_waf:get('__waf_config_version'))")
+with tempfile.TemporaryDirectory(prefix='waf-test-') as folder:
+    L.globals().TEMP = folder.encode()+b'/'
+    test('P2 atomic file replacement and lock contention',"local s=require'file_store';assert(s.withLock(TEMP..'config',function()return s.write(TEMP..'config','one')end));assert(s.withLock(TEMP..'config',function()return s.write(TEMP..'config','two')end));local f=assert(io.open(TEMP..'config'));assert(f:read('*a')=='two');f:close();ngx.shared.dict_locks:add('file:'..TEMP..'config',true,30);assert(not s.withLock(TEMP..'config',function()error('must not enter')end))")
+
+print('\nExisting rule benchmark (PCRE2 adapter):',flush=True)
+execute('arg={ROOT}')
+execute((ROOT/'tools/test_rule_hit_rate.lua').read_text())
+# Existing challenge suite uses its own intentionally non-cryptographic test doubles.
+T=LuaRuntime(unpack_returned_tuples=True)
+T.globals().arg=T.table_from([str(ROOT)])
+print('\nExisting challenge suite:',flush=True)
+T.execute((ROOT/'tools/test_challenge.lua').read_text())
+for code in compiled.values(): p.pcre2_code_free_8(code)
+print(f'\nSecurity regressions: {passed} passed, {len(failed)} failed')
+if failed: raise SystemExit(1)

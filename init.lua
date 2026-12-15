@@ -1,6 +1,8 @@
 -- 初始化
 -- 获取当前路径
-CURRENT_PATH = "e:/website/openresty/waf/"
+CURRENT_PATH = os.getenv('WAF_ROOT') or (ngx.config.prefix() .. 'waf/')
+CURRENT_PATH = CURRENT_PATH:gsub('\\', '/')
+if CURRENT_PATH:sub(-1) ~= '/' then CURRENT_PATH = CURRENT_PATH .. '/' end
 -- 全局变量
 RULE_FILES = {}
 WAF_CONFIG = {}
@@ -43,11 +45,10 @@ end
 -- 加载配置文件
 function load_config()
     local filename = CURRENT_PATH .. "conf.d/waf.conf"
-    WAF_CONFIG = {}
+    local config = {}
     local f = io.open(filename, "r")
     if not f then
-        ngx.log(ngx.ERR, "Failed to open config file: ", filename)
-        return
+        error('Failed to open config file: ' .. filename)
     end
     for line in f:lines() do
         line = cleanLine(line)
@@ -57,24 +58,37 @@ function load_config()
                 -- 剔除首尾成对的双引号或单引号，保留值内部合法空格
                 value = string.gsub(value, '^"(.-)"$', "%1")
                 value = string.gsub(value, "^'(.-)'$", "%1")
-                WAF_CONFIG[key] = value
-                ngx.log(ngx.INFO, "WAF Config line match: " .. key .. " = " .. value)
+                config[key] = value
             else
-                ngx.log(ngx.WARN, "Invalid config line: " .. line)
+                f:close()
+                error('Invalid config line: ' .. line)
             end
         end
     end
     f:close()
+    if config.mode ~= 'off' and config.mode ~= 'monitor' and config.mode ~= 'protection' then
+        error('Invalid WAF mode')
+    end
+    local limits = {
+        cc_limit={1,100000}, cc_seconds={1,3600}, decode_max_count={1,32},
+        body_max_size={1,16777216}, scan_max_size={1,4194304}, file_scan_max_size={1,1048576},
+        log_max_hosts={1,256}, log_message_limit={1024,65536},
+    }
+    for key, bounds in pairs(limits) do
+        if config[key] ~= nil then
+            local n = tonumber(config[key])
+            if not n or n ~= math.floor(n) or n < bounds[1] or n > bounds[2] then error('Invalid ' .. key) end
+        end
+    end
+    if config.challenge_secret and config.challenge_secret ~= '' and #config.challenge_secret < 32 then
+        error('challenge_secret must contain at least 32 bytes')
+    end
+    WAF_CONFIG = config
 end
 
 -- 加载 IP 列表
 function load_ips()
-    WHITE_IPS = {}
-    BLACK_IPS = {}
-    WHITE_CIDRS = {}
-    BLACK_CIDRS = {}
-    buildSet(nil, WHITE_IP_SET)
-    buildSet(nil, BLACK_IP_SET)
+    local WHITE_IPS, BLACK_IPS, WHITE_CIDRS, BLACK_CIDRS = {}, {}, {}, {}
 
     if WAF_CONFIG["mode"] == "off" then
         ngx.log(ngx.INFO, "WAF is off")
@@ -85,7 +99,7 @@ function load_ips()
     local black_ip_file = CURRENT_PATH .. "conf.d/blackIp"
     local iputils = require("ip")
 
-    local wf = io.open(white_ip_file, "r")
+    local wf = assert(io.open(white_ip_file, 'r'))
     if wf then
         for line in wf:lines() do
             line = cleanLine(line)
@@ -107,7 +121,7 @@ function load_ips()
     end
     ngx.log(ngx.INFO, "WAF white ips: " .. #WHITE_IPS .. " (cidrs: " .. #WHITE_CIDRS .. ")")
 
-    local bf = io.open(black_ip_file, "r")
+    local bf = assert(io.open(black_ip_file, 'r'))
     if bf then
         for line in bf:lines() do
             line = cleanLine(line)
@@ -129,6 +143,9 @@ function load_ips()
     end
     ngx.log(ngx.INFO, "WAF black ips: " .. #BLACK_IPS .. " (cidrs: " .. #BLACK_CIDRS .. ")")
 
+    _G.WHITE_IPS, _G.BLACK_IPS = WHITE_IPS, BLACK_IPS
+    _G.WHITE_CIDRS, _G.BLACK_CIDRS = WHITE_CIDRS, BLACK_CIDRS
+    WHITE_IP_SET, BLACK_IP_SET = {}, {}
     buildSet(WHITE_IPS, WHITE_IP_SET)
     buildSet(BLACK_IPS, BLACK_IP_SET)
 end
@@ -163,8 +180,7 @@ end
 
 --加载HOST白名单
 function load_hosts()
-    WHITE_HOST = {}
-    buildSet(nil, WHITE_HOST_SET)
+    local WHITE_HOST = {}
 
     if WAF_CONFIG["mode"] == "off" then
         ngx.log(ngx.INFO, "WAF is off")
@@ -172,7 +188,7 @@ function load_hosts()
     end
 
     local white_host_file = CURRENT_PATH .. "conf.d/whitehost"
-    local hf = io.open(white_host_file, "r")
+    local hf = assert(io.open(white_host_file, 'r'))
     if hf then
         for line in hf:lines() do
             line = cleanLine(line)
@@ -184,6 +200,8 @@ function load_hosts()
     end
     ngx.log(ngx.INFO, "WAF white hosts: " .. #WHITE_HOST)
 
+    _G.WHITE_HOST = WHITE_HOST
+    WHITE_HOST_SET = {}
     buildSet(WHITE_HOST, WHITE_HOST_SET)
 end
 
@@ -218,6 +236,7 @@ function ensure_lists_fresh()
         return
     end
     -- 重载失败时不推进版本号，下次请求自动重试，避免瞬时 IO 异常清空名单导致防护失效
+    local previous = { WHITE_IPS, BLACK_IPS, WHITE_CIDRS, BLACK_CIDRS, WHITE_IP_SET, BLACK_IP_SET, WHITE_HOST, WHITE_HOST_SET }
     local ok, err = pcall(function()
         load_ips()
         load_hosts()
@@ -226,6 +245,7 @@ function ensure_lists_fresh()
         LISTS_VERSION = ver
         ngx.log(ngx.INFO, "WAF lists hot-reloaded, version: ", tostring(ver))
     else
+        WHITE_IPS, BLACK_IPS, WHITE_CIDRS, BLACK_CIDRS, WHITE_IP_SET, BLACK_IP_SET, WHITE_HOST, WHITE_HOST_SET = unpack(previous)
         ngx.log(ngx.ERR, "failed to hot-reload WAF lists: ", tostring(err))
     end
 end
@@ -235,8 +255,9 @@ end
 local VALID_POSITIONS = { uri = true, body = true, cookie = true, ["user-agent"] = true, headers = true }
 
 function load_rules()
-    RULE_FILES = {}
+    local RULE_FILES = {}
     if WAF_CONFIG["mode"] == "off" then
+        _G.RULE_FILES = RULE_FILES
         return
     end
 
@@ -254,7 +275,8 @@ function load_rules()
                 else
                     local file_path = rules_directory .. file
                     ngx.log(ngx.INFO, "WAF initialized with rule: ", file_path)
-                    local ok, raw = pcall(require, key)
+                    local raw, load_err = require('rule_loader').read(file_path)
+                    local ok = raw ~= nil
                     if ok and type(raw) == "table" then
                         -- 切分 positions 并做白名单校验（未知 position 会被规则静默失效，必须告警）
                         local positions = {}
@@ -303,12 +325,50 @@ function load_rules()
                             rules     = preprocessed,
                         }
                     else
-                        ngx.log(ngx.ERR, "Failed to require rule ", key, ": ", tostring(raw))
+                        error('Failed to load rule ' .. key .. ': ' .. tostring(load_err))
                     end
                 end
             end
         end
     end
+    _G.RULE_FILES = RULE_FILES
+end
+
+local CONFIG_VERSION_KEY = '__waf_config_version'
+local CONFIG_VERSION = nil
+
+function snapshot_waf_state()
+    return { WAF_CONFIG, RULE_FILES, WHITE_IPS, BLACK_IPS, WHITE_CIDRS, BLACK_CIDRS,
+        WHITE_IP_SET, BLACK_IP_SET, WHITE_HOST, WHITE_HOST_SET, DEBUG }
+end
+
+function restore_waf_state(s)
+    WAF_CONFIG, RULE_FILES, WHITE_IPS, BLACK_IPS, WHITE_CIDRS, BLACK_CIDRS,
+        WHITE_IP_SET, BLACK_IP_SET, WHITE_HOST, WHITE_HOST_SET, DEBUG = unpack(s)
+end
+
+function reload_waf_transaction()
+    local previous = snapshot_waf_state()
+    local ok, err = pcall(function()
+        load_config(); load_ips(); load_hosts(); load_rules(); load_debug()
+    end)
+    if not ok then restore_waf_state(previous) end
+    return ok, err
+end
+
+function notify_config_changed()
+    local version, err = ngx.shared.nova_waf:incr(CONFIG_VERSION_KEY, 1, 0)
+    if not version then return false, err end
+    CONFIG_VERSION = version
+    return true
+end
+
+function ensure_config_fresh()
+    local version = ngx.shared.nova_waf:get(CONFIG_VERSION_KEY)
+    if version == nil or version == CONFIG_VERSION then return end
+    local ok, err = reload_waf_transaction()
+    if ok then CONFIG_VERSION = version
+    else ngx.log(ngx.ERR, 'configuration reload failed, old state retained: ', err) end
 end
 
 function load_debug()
@@ -317,14 +377,13 @@ function load_debug()
     local logPath = WAF_CONFIG["log_path"]
     if logPath and logPath ~= "" then
         local localFile = require("localFile")
-        localFile.ensureDirExists(logPath)
+        assert(localFile.ensureDirExists(logPath), 'Cannot create log directory')
     end
 end
 
 ngx.log(ngx.INFO, "WAF init...... ")
 
--- 初始化随机数种子
-math.randomseed(ngx.now() * 1000 + ngx.worker.pid())
+-- Non-security visual noise only; authentication uses security.random().
 
 ngx.log(ngx.INFO, "WAF loading config......")
 -- 执行初始化函数

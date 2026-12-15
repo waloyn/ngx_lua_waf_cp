@@ -22,6 +22,7 @@ end
 -- 响应JSON数据
 local function response(data, code)
     code = code or 200
+    auth.refreshSession() -- response terminates the request; refresh before ngx.exit
     ngx.status = code
     ngx.header.content_type = "application/json; charset=utf-8"
     ngx.say(cjson.encode({
@@ -34,23 +35,12 @@ end
 
 -- 获取POST/PUT请求体（兼容大报文落盘与安全 JSON 解码）
 local function getRequestBody()
-    ngx.req.read_body()
-    local data = ngx.req.get_body_data()
-    if not data then
-        local body_file = ngx.req.get_body_file()
-        if body_file then
-            local f = io.open(body_file, "rb")
-            if f then
-                data = f:read("*a")
-                f:close()
-            end
-        end
-    end
+    local data = require('request').readBody(524288)
     if not data or data == "" then
         return nil
     end
     local decoded, err = cjson.decode(data)
-    if not decoded then
+    if type(decoded) ~= 'table' then
         ngx.log(ngx.WARN, "Failed to decode request JSON body: ", tostring(err))
         return nil
     end
@@ -68,6 +58,8 @@ end
 
 -- 路由处理函数
 function _M.handle()
+    if ensure_config_fresh then ensure_config_fresh() end
+    if ensure_lists_fresh then ensure_lists_fresh() end
     local uri = ngx.var.uri
     local method = ngx.req.get_method()
 
@@ -103,15 +95,6 @@ function _M.handle()
         return
     end
 
-    -- 登出接口
-    if uri == "/api/logout" and method == "POST" then
-        local session_id = ngx.var.cookie_session_id
-        auth.logout(session_id)
-        ngx.header["Set-Cookie"] = buildCookieStr("session_id", "", { expires = "Thu, 01 Jan 1970 00:00:00 GMT" })
-        response({ message = "Logout successful" })
-        return
-    end
-
     -- 检查认证状态
     if string.match(uri, "^/api/") and uri ~= "/api/login" then
         if not checkAuth() then
@@ -124,6 +107,14 @@ function _M.handle()
                 return
             end
         end
+    end
+
+    -- Logout is authenticated and CSRF-protected like every other write.
+    if uri == '/api/logout' and method == 'POST' then
+        auth.logout(ngx.var.cookie_session_id)
+        ngx.header['Set-Cookie'] = buildCookieStr('session_id', '', { expires = 'Thu, 01 Jan 1970 00:00:00 GMT' })
+        response({ message = 'Logout successful' })
+        return
     end
 
     -- 统计数据接口
@@ -277,8 +268,7 @@ function _M.handle()
         response({ message = "Not Found" }, 404)
     end
 
-    -- 刷新会话和CSRF Token过期时间
-    auth.refreshSession()
+    response({ message = 'Method Not Allowed' }, 405)
 end
 
 return _M

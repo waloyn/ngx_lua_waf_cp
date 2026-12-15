@@ -1,98 +1,60 @@
 local _M = {}
-local ngx = ngx
+local security = require "security"
+local PREFIX = 'session:'
+local TTL = 3600
 
--- 用户凭证（实际应用中应该使用数据库或配置文件存储）
-local users = {
-    admin = {
-        password = "admin", -- 实际应用中应该使用加密存储
-        role = "admin"
-    }
-}
-
--- 生成随机十六进制字符串
-local function randomHex(len)
-    local bytes = {}
-    for i = 1, len do
-        bytes[i] = string.format("%02x", math.random(0, 255))
-    end
-    return table.concat(bytes)
+local function adminName()
+    local name = WAF_CONFIG and WAF_CONFIG.admin_username or 'admin'
+    if type(name) ~= 'string' or not name:match('^[%w_%-]+$') then return nil end
+    return name
 end
 
--- 生成会话ID（包含随机熵源）
-local function generateSessionId()
-    return ngx.md5(ngx.now() .. ngx.var.remote_addr .. ngx.worker.pid() .. randomHex(16))
+local function validId(id)
+    return type(id) == 'string' and #id == 64 and id:match('^[a-f0-9]+$') ~= nil
 end
 
--- 生成CSRF Token
-local function generateCsrfToken()
-    return ngx.md5(randomHex(16) .. ngx.now() .. ngx.worker.pid())
+local function session(id)
+    if not validId(id) then return nil end
+    local raw = ngx.shared.sessions:get(PREFIX .. id)
+    if type(raw) ~= 'string' then return nil end
+    local user, csrf = raw:match('^v1|([%w_%-]+)|([a-f0-9]+)$')
+    if user ~= adminName() or not validId(csrf) then return nil end
+    return raw, csrf
 end
 
--- 验证用户凭证
 function _M.authenticate(username, password)
-    local user = users[username]
-    if user and user.password == password then
-        local session_id = generateSessionId()
-        local csrf_token = generateCsrfToken()
-        ngx.shared.sessions:set(session_id, username, 3600)
-        ngx.shared.sessions:set("csrf:" .. session_id, csrf_token, 3600)
-        return session_id, csrf_token
-    end
-    return nil, nil
+    if username ~= adminName() or not security.verifyPassword(password,
+        WAF_CONFIG and WAF_CONFIG.admin_password_hash) then return nil end
+    local id = security.randomHex(32)
+    local csrf = security.randomHex(32)
+    if not id or not csrf then return nil end
+    -- One typed record: no half-created session/CSRF pair, no cache-key confusion.
+    local ok = ngx.shared.sessions:safe_add(PREFIX .. id, 'v1|' .. username .. '|' .. csrf, TTL)
+    if not ok then return nil end
+    return id, csrf
 end
 
--- 验证会话
 function _M.validateSession()
-    local session_id = ngx.var.cookie_session_id
-    if not session_id then
-        return false
-    end
-
-    local username = ngx.shared.sessions:get(session_id)
-    if not username then
-        return false
-    end
-
-    return true
+    return session(ngx.var.cookie_session_id) ~= nil
 end
 
--- 验证CSRF Token
 function _M.validateCsrf()
-    local session_id = ngx.var.cookie_session_id
-    if not session_id then
-        return false
-    end
-    local stored_token = ngx.shared.sessions:get("csrf:" .. session_id)
-    local request_token = ngx.req.get_headers()["X-CSRF-Token"]
-    if not stored_token or not request_token then
-        return false
-    end
-    return stored_token == request_token
+    local _, csrf = session(ngx.var.cookie_session_id)
+    local headers = ngx.req.get_headers()
+    local token = headers['x-csrf-token'] or headers['X-CSRF-Token']
+    return csrf ~= nil and security.equal(csrf, token)
 end
 
--- 刷新会话和CSRF Token过期时间
 function _M.refreshSession()
-    local session_id = ngx.var.cookie_session_id
-    if session_id then
-        local username = ngx.shared.sessions:get(session_id)
-        if username then
-            ngx.shared.sessions:set(session_id, username, 3600)
-            local csrf_token = ngx.shared.sessions:get("csrf:" .. session_id)
-            if csrf_token then
-                ngx.shared.sessions:set("csrf:" .. session_id, csrf_token, 3600)
-            end
-        end
-    end
+    local id = ngx.var.cookie_session_id
+    if not session(id) then return false end
+    return ngx.shared.sessions:expire(PREFIX .. id, TTL)
 end
 
--- 注销会话
-function _M.logout(session_id)
-    if session_id then
-        ngx.shared.sessions:delete("csrf:" .. session_id)
-        ngx.shared.sessions:delete(session_id)
-        return true
-    end
-    return false
+function _M.logout(id)
+    if not validId(id) then return false end
+    ngx.shared.sessions:delete(PREFIX .. id)
+    return true
 end
 
 return _M

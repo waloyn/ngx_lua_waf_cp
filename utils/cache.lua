@@ -42,6 +42,11 @@ function _M:cacheIncr(key, increment, expireTime)
     return value, err
 end
 
+-- Fixed window: init_ttl applies only when the key is created; never refresh it.
+function _M:cacheFixedIncr(key, increment, seconds)
+    return self.cache:incr(key, increment or 1, 0, seconds)
+end
+
 -- 仅当 key 不存在时写入（原子），用于节流/单次标记
 function _M:cacheAdd(key, value, expireTime)
     local ok, err = self.cache:add(key, value, expireTime)
@@ -78,11 +83,8 @@ end
 
 -- 删除指定键值对
 function _M:cacheDel(key)
-    local ok, err = self.cache:delete(key)
-    if not ok then
-        ngx.log(ngx.ERR, "failed to delete key: " .. key, err)
-    end
-    return ok, err
+    self.cache:delete(key)
+    return true
 end
 
 return _M

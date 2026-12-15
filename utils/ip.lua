@@ -260,58 +260,34 @@ function _M.getClientIP(headers)
         return remote_addr
     end
 
-    local is_private = _M.isPrivateIP(remote_addr)
-    local has_cdn_ips = cdn_ips_config and trim(cdn_ips_config) ~= ""
-    local is_in_cdn_ips = has_cdn_ips and _M.isIpInConfiguredCdn(remote_addr, cdn_ips_config)
-
-    -- 若显式配置了受信任 CDN IP 段，公网直连来源必须命中该网段（内网代理不受此限制）
-    if has_cdn_ips and not is_private and not is_in_cdn_ips then
-        return remote_addr
+    -- No implicit private-network trust, provider auto-detection or leftmost-XFF trust.
+    local req_headers = headers or ngx.req.get_headers(0)
+    if cdn_mode and type(cdn_header) == 'string' and cdn_header:match('^[%w%-]+$')
+        and _M.isIpInConfiguredCdn(remote_addr, cdn_ips_config) then
+        local value = getHeaderValue(cdn_header, req_headers)
+        local real_ip = type(value) == 'string' and _M.cleanAndValidateIP(value) or nil
+        return real_ip or remote_addr
     end
-
-    -- 按需获取请求头 table
-    local req_headers = headers
-    if not req_headers and ngx and ngx.req and ngx.req.get_headers then
-        local ok, h = pcall(ngx.req.get_headers)
-        if ok and type(h) == "table" then
-            req_headers = h
-        end
+    local proxy_list = trust_proxy and _M.parseIpList(WAF_CONFIG.proxy_ips) or nil
+    if not _M.isIpInList(remote_addr, proxy_list) then return remote_addr end
+    local raw = getHeaderValue('x-forwarded-for', req_headers)
+    if raw == nil then
+        local value = getHeaderValue('x-real-ip', req_headers)
+        return (type(value) == 'string' and _M.cleanAndValidateIP(value)) or remote_addr
     end
-
-    -- 1. 优先使用用户自定义的 CDN 真实 IP 请求头（若配置）
-    if cdn_header and trim(cdn_header) ~= "" then
-        local val = getHeaderValue(cdn_header, req_headers)
-        local real_ip = extractFirstIP(val)
-        if real_ip then
-            return real_ip
-        end
+    if type(raw) ~= 'string' or #raw > 4096 then return remote_addr end
+    local chain = {}
+    for item in (raw .. ','):gmatch('(.-),') do
+        local candidate = _M.cleanAndValidateIP(item)
+        if not candidate or #chain >= 32 then return remote_addr end
+        chain[#chain+1] = candidate
     end
-
-    -- 2. 匹配主流 CDN 专属真实 IP 头部（阿里 ESA 的 Ali-CDN-Real-IP、Cloudflare 的 CF-Connecting-IP 等）
-    -- 阿里 ESA 节点会在边缘将真实客户端 IP 写入 Ali-CDN-Real-IP，优先级最高，避免 XFF 链伪造
-    for i = 1, #CDN_PROPRIETARY_HEADERS do
-        local hname = CDN_PROPRIETARY_HEADERS[i]
-        local val = getHeaderValue(hname, req_headers)
-        local real_ip = extractFirstIP(val)
-        if real_ip then
-            return real_ip
-        end
+    local current = remote_addr
+    for i = #chain, 1, -1 do
+        if not _M.isIpInList(current, proxy_list) then break end
+        current = chain[i]
     end
-
-    -- 3. 通用代理转发头（X-Forwarded-For / X-Real-IP / X-Client-IP / WL-Proxy-Client-IP）
-    -- 仅当直接来源是内网代理、命中受信 CDN 网段、或开启了 cdn_mode 时才解析通用代理头，防止普通外网攻击者伪造 XFF
-    if is_private or is_in_cdn_ips or cdn_mode then
-        for i = 1, #PROXY_STANDARD_HEADERS do
-            local hname = PROXY_STANDARD_HEADERS[i]
-            local val = getHeaderValue(hname, req_headers)
-            local real_ip = extractFirstIP(val)
-            if real_ip then
-                return real_ip
-            end
-        end
-    end
-
-    return remote_addr
+    return current
 end
 
 -- 是否内网IP

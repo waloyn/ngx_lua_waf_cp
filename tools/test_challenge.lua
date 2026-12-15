@@ -103,13 +103,15 @@ local function new_dict()
     end
     function d:expire(k, ttl) if dict_store[k] == nil then return nil, "not found" end; dict_expire[k] = os.time() + ttl; return true end
     function d:delete(k) dict_store[k] = nil; dict_expire[k] = nil; return true end
+    d.safe_add = d.add
+    d.safe_set = d.set
     return d
 end
 
 local response = { body = nil, status = nil, headers = {}, cookies = {}, redirect = nil, exited = nil }
 local ngx_stub
 ngx_stub = {
-    shared = { nova_waf = new_dict(), nova_waf_count = new_dict() },
+    shared = { nova_waf = new_dict(), nova_waf_count = new_dict(), nova_waf_keys = new_dict() },
     -- 代理表：每次赋值都写入 response.headers，便于断言最新响应头
     header = setmetatable({}, {
         __newindex = function(_, k, v) response.headers[k] = v end,
@@ -148,6 +150,8 @@ ngx_stub = {
         for i = 1, #s do h = (h * 33 + s:byte(i)) % 4294967296 end
         return string.format("%08x", h)
     end,
+    -- Non-cryptographic 20-byte HMAC placeholder: only tests control flow and binding.
+    hmac_sha1 = function(key, s) return string.rep(ngx_stub.md5(key .. s), 3):sub(1, 20) end,
     log = function() end,
     say = function(s) response.body = (response.body or "") .. tostring(s) end,
     exit = function(code) response.exited = code; error({ __exit = code }, 0) end,
@@ -199,7 +203,7 @@ local reset_response
 
 local function reset()
     dict_store = {}
-    ngx_stub.shared = { nova_waf = new_dict(), nova_waf_count = new_dict() }
+    ngx_stub.shared = { nova_waf = new_dict(), nova_waf_count = new_dict(), nova_waf_keys = new_dict() }
     reset_response()
 end
 

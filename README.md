@@ -1,5 +1,7 @@
 # WAF项目分析文档
 
+> **安全升级：** 不再提供默认管理员密码；后台仅监听 `127.0.0.1:9520`。升级前请阅读 [安全部署与迁移](SECURITY.md)，配置 PBKDF2 密码哈希、可信代理列表和请求扫描上限。
+
 ## 项目概述
 
 这是一个基于 **OpenResty/Nginx + Lua** 实现的 **Web应用防火墙(WAF)** 项目。采用模块化设计，在Nginx请求处理的不同阶段进行安全检测和防护。
@@ -21,7 +23,7 @@
 │   ├── whitehost        # 域名白名单
 │   └── 403.html         # 拦截页面
 ├── utils/
-│   ├── cache.lua        # 缓存管理 (滑动窗口 incr+expire)
+│   ├── cache.lua        # 缓存管理 (累积评分 + 固定窗口CC计数)
 │   ├── count.lua        # 统计计数
 │   ├── decoder.lua      # 载荷解码 (递归 URL + HTML 实体)
 │   ├── ip.lua           # IP处理工具 / GeoIP2
@@ -133,9 +135,8 @@
 - **热更新**: 通过管理后台保存黑/白名单后立即生效,无需重载 nginx
 
 #### 域名管理
-- 域名白名单机制
-- 支持完整域名匹配
-- 保存后立即生效,无需重载 nginx
+- 不再允许客户端 Host 触发 WAF 豁免；`whitehost` 仅保留旧管理接口兼容，不影响防护。
+- 站点隔离由 Nginx 的 server/location 配置完成；未知 Host 应由默认虚拟主机拒绝。
 
 #### 名单热更新机制
 - 各 worker 拥有独立 Lua VM,名单内存副本互不可见
@@ -193,7 +194,7 @@ block_timeout = 600       # IP封禁时长(秒)
 │  init_by_lua_file (init.lua)                                │
 │  - 加载配置文件 (waf.conf)                                   │
 │  - 加载IP黑白名单                                            │
-│  - 加载域名白名单                                            │
+│  - 加载兼容名单（Host 不再豁免检测）                          │
 │  - 加载攻击检测规则                                          │
 └─────────────────────┬───────────────────────────────────────┘
                       │
@@ -203,7 +204,7 @@ block_timeout = 600       # IP封禁时长(秒)
 │                                                             │
 │  1. 检查WAF模式 (off/monitor/protection)                     │
 │  2. 检查IP白名单 → 放行                                      │
-│  3. 检查域名白名单 → 放行                                     │
+│  3. Host 不作为可信凭据，不豁免检测                            │
 │  4. 检查IP黑名单 → 拦截                                       │
 │  5. 检查IP是否被封禁 → 拦截                                   │
 │  6. 检查CC攻击 → 挑战/拦截                                   │
@@ -273,7 +274,8 @@ local normalized = decoder.unescape(input, max_decode_count)
 ```
 
 #### 数据格式与 position 约定
-- `position` 合法取值: **`uri` / `body` / `cookie` / `user-agent`**, 由 `init.lua` 白名单校验,未知值记 WARN。
+- `position` 合法取值: **`uri` / `body` / `cookie` / `user-agent` / `headers`**，未知值拒绝加载。
+- 规则文件仅支持纯数据表（`return {...}` 或 `local _M = {...}; return _M`）；禁止函数、条件、循环和任意 Lua 执行。
 - 引擎在 access 阶段把待检测数据拼为带前缀的字符串入 `checkData`:
   - `"uri: <decoded_uri>"`
   - `"body: <decoded_body>"`
@@ -294,6 +296,7 @@ local normalized = decoder.unescape(input, max_decode_count)
 ```lua
 -- 缓存字典
 nova_waf        # 50MB - 主缓存(IP封禁、攻击计数等)
+nova_waf_keys   # 64KB - 独立挑战签名密钥
 nova_waf_count  # 10MB - 统计数据
 dict_locks      # 5MB  - 分布式锁
 sessions        # 1MB  - 会话管理
@@ -305,8 +308,8 @@ block:{ip}          # IP封禁状态
 possibly:{ip}       # 疑似攻击置信度
 attack:{ip}         # 攻击次数
 attackCount:{ip}    # 历史攻击计数
-cc:{ip}             # CC攻击计数 (滑动窗口)
-ccp:{ip}            # 已通过挑战者的独立CC计数
+ccw:{ip}            # CC固定窗口计数
+ccpw:{ip}           # 已通过挑战者的独立固定窗口计数
 beh:{ip}            # 行为检测：最近请求时间/间隔/规律计数
 behc:{ip}           # 行为检测采样计数
 chal:{id}           # 挑战内容（类型/IP/时间/答案/回跳地址）
@@ -315,12 +318,12 @@ chalissue:{ip}      # 单IP挑战下发频次
 chalfail:{ip}       # 挑战失败次数
 chaln:{ip}          # CC触发的挑战升级计数
 behchaln:{ip}       # 行为触发的挑战升级计数
-csrf:{session_id}   # CSRF Token (管理后台)
+session:{id}        # 带类型的用户和CSRF单记录（管理后台）
 ```
 
-#### 滑动窗口计数
-`utils/cache.lua` 的 `cacheIncr(key, inc, ttl)` 采用 `shared:incr(...) + shared:expire(...)`,在原子递增的基础上每次显式刷新 TTL,
-保证 CC 防护(60s 内 100 次)和 possibly 累加都遵循"最近 N 秒内累计"的滑动窗口语义,而非"自首次起 N 秒"的固定窗口。
+#### 窗口计数
+`cacheFixedIncr(key, inc, ttl)` 仅在键创建时设置 TTL，用于 CC 固定窗口；窗口到期归零，持续低频请求不会无限累积。
+`cacheIncr` 的递增和刷新 TTL 仅用于累积评分/空闲重置状态，不宣称为最近 N 秒的滑动窗口。
 
 ### 4. 日志系统
 
@@ -330,7 +333,7 @@ csrf:{session_id}   # CSRF Token (管理后台)
 - 按域名和日期分类存储
 - 同 host 的 logger 实例**模块级复用**,跨请求共享 buffer,batching 真正生效
 - `Waf:recordRequest` 通过 `ngx.timer.at(0, ...)` 把磁盘 IO 推出 access 热路径
-- 文件名取自 Host header,经 `sanitizeHost` 清理 NTFS 非法字符(`\ / : * ? " < > |`)与首尾点,纯点 host 回落 `unknown`
+- 文件名取自配置的 `server_name`，经 `sanitizeHost` 清理；Host 实例有容量上限，溢出归入 `unknown`，不预分配大型缓冲表。
 
 #### 编码安全
 - JSON 编码使用 `cjson.safe`: 遇到非法 UTF-8 字节返回 nil+err,不会 raise 中断攻击处理
@@ -411,7 +414,7 @@ csrf:{session_id}   # CSRF Token (管理后台)
 
 #### 文件操作
 - `GET /api/read-file?file=` - 读取文件
-- `POST /api/save-file` - 保存文件(`blackIp` / `whiteIp` / `whitehost` 保存后立即生效;`waf.conf` 需重载)
+- `POST /api/save-file` - 原子保存文件（IP名单热更新；`waf.conf`/规则需调用 `/api/reload-config` 验证并广播到各 worker）
 
 ## 配置说明
 
@@ -427,8 +430,9 @@ debug = "on"  # on/off
 # 代理与CDN配置
 trust_proxy = "off"   # 是否信任反向代理转发头（X-Forwarded-For / X-Real-IP）
 cdn_mode = "off"      # CDN加速模式开关（站点接入阿里ESA、Cloudflare等CDN时开启）
-cdn_header = ""       # 指定CDN真实IP请求头（留空自动识别：Ali-CDN-Real-IP、CF-Connecting-IP等）
-cdn_ips = ""          # 受信任CDN节点IP/CIDR网段（可选，多个逗号分隔）
+cdn_header = ""       # CDN开启时明确指定提供商的权威头；不自动识别其他头
+cdn_ips = ""          # 明确受信任CDN节点IP/CIDR；空列表不信任
+proxy_ips = ""        # trust_proxy开启时明确指定代理IP/CIDR；XFF从右向左剥离
 
 # 日志路径
 log_path = "e:/website/openresty/logs/waf"
@@ -462,7 +466,9 @@ exp_xxe = "on"            # XXE攻击检测
 
 
 # 请求限制
-body_max_size = 52428800  # 请求体最大大小(字节) 50MB
+body_max_size = 1048576   # 默认请求上限 1 MiB
+scan_max_size = 1048576   # Lua 实际扫描上限，超限拒绝
+file_scan_max_size = 262144 # 单文件专用扫描上限 256 KiB
 decode_max_count = 10     # 最大解码次数
 
 # CC防护

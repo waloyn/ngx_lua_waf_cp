@@ -134,8 +134,32 @@ end
 
 -- 智能分类攻击类型、统计键名、攻击目标与是否为CC攻击（对齐安全分析报告）
 local function classifyAttack(ruleName, uri)
-    local raw = (ruleName or "") .. " " .. (uri or "")
-    local lower = string.lower(raw)
+    local lower = string.lower(ruleName or '')
+    local family = lower:match('^(.-)%s+%-%s+') or lower
+    local families = {
+        ['sql injection']={'SQL注入攻击','sqli','数据',false},
+        ['nosql injection']={'NoSQL注入','nosql','数据',false},
+        ['xss']={'跨站脚本攻击(XSS)','xss','应用',false},
+        ['xxe']={'XML外部实体注入','xxe','数据',false},
+        ['ssrf']={'SSRF漏洞攻击','ssrf','应用',false},
+        ['ssti']={'SSTI模板注入','ssti','应用',false},
+        ['spring boot']={'Spring框架漏洞攻击','spring','应用',false},
+        ['path traversal']={'文件包含漏洞攻击','file_inclusion','文件',false},
+        ['command injection']={'远程代码执行漏洞攻击','cmd','服务器',false},
+        ['deserialization']={'反序列化漏洞攻击','deserialize','服务器',false},
+        ['dnslog']={'DNS重绑定攻击','dns','服务器',false},
+        ['ldap injection']={'LDAP注入','ldap','数据',false},
+        ['file upload']={'恶意文件上传','upload','文件',false},
+        ['backup file']={'可疑文件访问','suspicious_file','文件',false},
+        ['sensitive file exposure']={'敏感文件探测','sensitive_file','文件',false},
+        ['bot']={'Unknown扫描','scanner','其他',false},
+    }
+    local category = families[family]
+    if family == 'sql injection' and (lower:find('sleep',1,true) or lower:find('benchmark',1,true)
+        or lower:find('blind',1,true) or lower:find('waitfor',1,true)) then
+        return 'SQL盲注攻击探测', 'sql_blind', '数据', false
+    end
+    if category then return unpack(category) end
 
     if lower:find("behavior challenge", 1, true) or lower:find("behavior detection", 1, true) then
         return "异常行为访问", "behavior", "其他", true
@@ -143,10 +167,12 @@ local function classifyAttack(ruleName, uri)
         return "CC攻击", "cc", "其他", true
     elseif lower:find("challenge failure", 1, true) then
         return "人机验证失败", "challenge", "其他", true
-    elseif lower:find("cc", 1, true) then
+    elseif lower == 'cc' or lower:match('^cc%s') then
         return "CC攻击", "cc", "其他", true
     elseif lower:find("blind", 1, true) or lower:find("sleep", 1, true) or lower:find("benchmark", 1, true) or lower:find("waitfor", 1, true) then
         return "SQL盲注攻击探测", "sql_blind", "数据", false
+    elseif lower:find('nosql', 1, true) then
+        return 'NoSQL注入', 'nosql', '数据', false
     elseif lower:find("sql", 1, true) then
         return "SQL注入攻击", "sqli", "数据", false
     elseif lower:find("xss", 1, true) or lower:find("script", 1, true) or lower:find("alert", 1, true) then

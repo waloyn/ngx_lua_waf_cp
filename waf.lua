@@ -62,7 +62,7 @@ function Waf:new()
     local ipAddr = ip.getClientIP()
     -- 0 表示不限制 header 数量，避免攻击者发 >100 个 header 时形成 WAF 盲区
     local headers = ngx.req.get_headers(0)
-    local host = headers["Host"] or headers["host"] or ngx.var.host
+    local host = ngx.var.server_name or 'unknown' -- configured identity, not client Host
     local instance = {
         ip = ipAddr,
         host = host,
@@ -94,15 +94,8 @@ function Waf:isWhiteIp()
 end
 
 function Waf:isWhiteHost()
-    if not self.host then
-        return false
-    end
-    local lower_host = tostring(self.host):lower()
-    if WHITE_HOST_SET[lower_host] == true then
-        return true
-    end
-    local host_only = lower_host:match("^([^:]+)")
-    return host_only ~= nil and WHITE_HOST_SET[host_only] == true
+    -- Host is not an authentication credential. Legacy whitehost never bypasses WAF.
+    return false
 end
 
 function Waf:isBlackIp()
@@ -199,12 +192,23 @@ function Waf:recordRequest(rule, body)
         ip = self.ip,
         request_time = ngx.localtime(),
         http_method = ngx.var.request_method,
-        request_uri = ngx.var.request_uri,
+        request_uri = (ngx.var.uri or '/'):sub(1, 2048),
         request_protocol = ngx.var.server_protocol,
-        request_data = body,
-        user_agent = ngx.var.http_user_agent,
-        headers = self.headers
+        request_data = '', -- bodies can contain passwords/tokens; do not persist by default
+        user_agent = (ngx.var.http_user_agent or ''):sub(1, 512),
+        headers = {}
     }
+    local n = 0
+    for k, v in pairs(self.headers) do
+        local name = tostring(k):lower()
+        if name ~= 'cookie' and name ~= 'authorization' and name ~= 'proxy-authorization'
+            and not name:find('token', 1, true) and not name:find('secret', 1, true)
+            and not name:find('key', 1, true) then
+            n = n + 1
+            if n > 16 then break end
+            logTable.headers[name:sub(1, 64)] = tostring(type(v) == 'table' and v[1] or v):sub(1, 128)
+        end
+    end
     local logStr, err = cjson.encode(logTable)
     if logStr then
         asyncLog(self.host, logStr)
@@ -279,18 +283,19 @@ function Waf:isCCAttack(passed)
     local limit = tonumber(WAF_CONFIG["cc_limit"]) or 100
     local seconds = tonumber(WAF_CONFIG["cc_seconds"]) or 60
 
-    local key = self.key_cc
+    local key = 'ccw:' .. self.ip
     if passed then
         -- 已通过挑战的客户端使用独立的高水位计数，防止“解一次题后无限刷”
         local factor = tonumber(WAF_CONFIG["cc_passed_factor"]) or 6
         if factor < 1 then factor = 1 end
         limit = limit * factor
-        key = "ccp:" .. self.ip
+        key = 'ccpw:' .. self.ip
     end
 
     -- 原子递增，避免高并发计数丢失
-    local count = self.cache:cacheIncr(key, 1, seconds) or 1
-    if count > limit then
+    if seconds <= 0 or limit < 1 then return true end
+    local count = self.cache:cacheFixedIncr(key, 1, seconds)
+    if not count or count > limit then
         return true
     end
     return false
@@ -350,26 +355,20 @@ function Waf:shouldLogThrottled(kind)
 end
 
 function Waf:handleCC(reason, detail)
-    local issued, created = false, false
-    -- 仅对浏览器页面导航下发 HTML 挑战；接口/静态资源继续返回 429，避免客户端解析异常
+    -- issue records through on_issue before its terminating ngx.exit.
     if self:isChallengeEnabled() and self:isNavigationRequest() then
-        issued, created = challenge.issue(self, {
-            reason = reason,
-            orig = ngx.var.request_uri,
+        local issued = challenge.issue(self, {
+            reason = reason, orig = ngx.var.request_uri,
+            on_issue = function(created)
+                self.count:addReqDenyCount()
+                if created and self:shouldLogThrottled('cc_challenge') then
+                    self:recordRequest('CC Challenge', '')
+                    self.count:addAttackCount('CC Challenge', self.ip, self.host, ngx.var.request_uri)
+                end
+            end,
         })
-        if issued then
-            self.count:addReqDenyCount()
-            if created and self:shouldLogThrottled("cc_challenge") then
-                ngx.log(ngx.WARN, "CC challenge issued: ", self.ip,
-                    " reason=", tostring(reason), " detail=", tostring(detail))
-                self:recordRequest("CC Challenge", "")
-                self.count:addAttackCount("cc", self.ip, self.host, ngx.var.request_uri)
-            end
-            return
-        end
+        if issued then return end
     end
-
-    self.count:addReqDenyCount()
     if self:shouldLogThrottled("cc_block") then
         ngx.log(ngx.WARN, "CC Attack: ", self.ip, " (", tostring(detail or reason), ")")
         self:recordRequest("CC Attack", "")
@@ -383,22 +382,12 @@ function Waf:_getRawBody()
     if self._raw_body_cached then
         return self._raw_body
     end
-    ngx.req.read_body()
-    local body = ngx.req.get_body_data()
-    if not body then
-        -- body 落盘到临时文件时，get_body_data 返回 nil，回读文件避免规则绕过
-        local body_file = ngx.req.get_body_file()
-        if body_file then
-            local f = io.open(body_file, "rb")
-            if f then
-                body = f:read("*all")
-                f:close()
-            end
-        end
-    end
-    self._raw_body = body or ""
+    local limit = math.min(tonumber(WAF_CONFIG.body_max_size) or 1048576,
+        tonumber(WAF_CONFIG.scan_max_size) or 1048576)
+    local body, err = require('request').readBody(limit)
+    self._raw_body, self._raw_body_error = body, err
     self._raw_body_cached = true
-    return self._raw_body
+    return body
 end
 
 function Waf:attack()
@@ -435,35 +424,69 @@ function Waf:attack()
         end
     end
 
-    -- multipart 上传：先去掉文件正文再归一化匹配（文件名/字段/段头仍参与匹配），
-    -- 避免 xls、zip 等二进制体的随机字节命中载荷特征
     local raw_body = self:_getRawBody()
-    local body = decoder.unescape(
-        decoder.strip_multipart_files(raw_body, ngx.var.content_type or self.headers["content-type"]),
-        max_decode_count)
-    if body == nil then
-        if self:inAttack("Malicious encoding - Body", "", "high", "恶意编码攻击", self.possibly_count) then
-            self:ret403("Malicious encoding detected.")
+    if raw_body == nil then
+        if WAF_CONFIG.mode ~= 'monitor' then self:retStatus(413, 'Request scan limit exceeded') end
+        return
+    end
+    local content_type = ngx.var.content_type or self.headers['content-type'] or ''
+    local visible, files, parse_err = decoder.multipart(raw_body, content_type, WAF_CONFIG.file_scan_max_size)
+    if not visible then
+        if self:inAttack('Invalid multipart body', '', 'high', parse_err, self.possibly_count) then
+            self:ret403('Invalid multipart body')
         end
         return
     end
-    if body ~= "" then
-        table.insert(checkData, { pos = "body", is_header = false, text = body })
+    local body = decoder.unescape(visible, max_decode_count)
+    if not body then
+        if self:inAttack('Malicious encoding - Body', '', 'high', 'encoding', self.possibly_count) then
+            self:ret403('Malicious encoding detected.')
+        end
+        return
+    end
+    if body ~= '' then checkData[#checkData+1] = { pos='body', text=body } end
+    for _, file in ipairs(files) do
+        -- Full bounded file body: use dedicated upload patterns, not generic binary-sensitive rules.
+        checkData[#checkData+1] = { pos='file', text=file }
+    end
+    local media = content_type:match('^%s*([^;]+)') or ''
+    media = media:lower()
+    if media == 'application/json' or media:match('%+json$') then
+        local values, err = decoder.json_values(raw_body)
+        if not values then
+            if self:inAttack('Invalid JSON body', '', 'high', err, self.possibly_count) then self:ret403('Invalid JSON body') end
+            return
+        end
+        for _, value in ipairs(values) do
+            local text = decoder.unescape(value, max_decode_count)
+            if not text then
+                if self:inAttack('Malicious encoding - JSON', '', 'high', 'encoding', self.possibly_count) then self:ret403('Malicious encoding detected.') end
+                return
+            end
+            checkData[#checkData+1] = { pos='body', text=text }
+        end
     end
 
     -- 规则匹配（positions 和 pattern 已在 init 阶段预处理）
     for _, item in ipairs(checkData) do
-        for _, rule in pairs(RULE_FILES) do
+        for rule_key, rule in pairs(RULE_FILES) do
             local hit_pos = nil
             for _, p in ipairs(rule.positions) do
-                if item.pos == p or (p == "headers" and item.is_header) then
+                if item.pos == p or (p == 'headers' and item.is_header)
+                    or (item.pos == 'file' and rule_key == 'upload' and p == 'body') then
                     hit_pos = item.pos
                     break
                 end
             end
             if hit_pos then
                 for _, patternItem in ipairs(rule.rules) do
-                    if ngx.re.match(item.text, patternItem.pattern, "isjo") then
+                    local matched, err = ngx.re.match(item.text, patternItem.pattern, 'isjo')
+                    if err then
+                        ngx.log(ngx.ERR, 'WAF regex failed: ', err)
+                        if WAF_CONFIG.mode ~= 'monitor' then self:ret403('Inspection failed') end
+                        return
+                    end
+                    if matched then
                         local should_block = self:inAttack(
                             rule.name .. " - " .. hit_pos .. " - " .. patternItem.name,
                             body,
@@ -506,7 +529,9 @@ function Waf:calculateRequestSize()
     -- chunked 传输无 content_length，复用已缓存的 body 长度（避免重复读文件）
     local body_length = tonumber(ngx.var.content_length)
     if not body_length then
-        body_length = #self:_getRawBody()
+        local body = self:_getRawBody()
+        if body == nil then return math.huge end
+        body_length = #body
     end
     local method_size = #ngx.req.get_method()
     local uri_size = #ngx.var.request_uri
@@ -516,6 +541,7 @@ end
 
 function Waf:process()
     -- 名单热更新：管理员改动 IP 黑白名单 / Host 白名单后，本 worker 下一次请求即生效（无需重载 nginx）
+    if ensure_config_fresh then ensure_config_fresh() end
     if ensure_lists_fresh then ensure_lists_fresh() end
 
     -- 人机验证提交入口：必须在统计/名单/CC 判定之前处理，否则验证请求自身会被计入 CC 计数
@@ -535,9 +561,6 @@ function Waf:process()
         return
     elseif self:isWhiteIp() then
         ngx.log(ngx.INFO, "White IP: ", self.ip)
-        return
-    elseif self:isWhiteHost() then
-        ngx.log(ngx.INFO, "White HOST: ", tostring(self.host))
         return
     end
 
@@ -591,7 +614,6 @@ function Waf:process()
                 self.count:addAttackCount("Behavior Detection", self.ip, self.host, ngx.var.request_uri)
             end
         elseif verdict == "block" then
-            self.count:addReqDenyCount()
             if self:shouldLogThrottled("behavior_block") then
                 ngx.log(ngx.WARN, "Behavior blocked: ", self.ip, " score=", score,
                     " reasons=", table.concat(reasons, ","))
@@ -601,10 +623,18 @@ function Waf:process()
             self:ret403("Abnormal access behavior detected")
             return
         elseif verdict == "challenge" then
-            local issued, created = challenge.issue(self, { reason = "behavior", orig = ngx.var.request_uri })
+            local issued = challenge.issue(self, {
+                reason = 'behavior', orig = ngx.var.request_uri,
+                on_issue = function(created)
+                    self.count:addReqDenyCount()
+                    if created and self:shouldLogThrottled('behavior_challenge') then
+                        self:recordRequest('Behavior Challenge', '')
+                        self.count:addAttackCount('Behavior Challenge', self.ip, self.host, ngx.var.request_uri)
+                    end
+                end,
+            })
             if not issued then
                 -- 挑战关闭或下发失败：按可疑行为降级处置，避免放行
-                self.count:addReqDenyCount()
                 if self:shouldLogThrottled("behavior_block") then
                     ngx.log(ngx.WARN, "Behavior blocked (challenge unavailable): ", self.ip, " score=", score)
                     self:recordRequest("Behavior Detection", "")
@@ -612,13 +642,6 @@ function Waf:process()
                 end
                 self:ret403("Abnormal access behavior detected")
                 return
-            end
-            self.count:addReqDenyCount()
-            if created and self:shouldLogThrottled("behavior_challenge") then
-                ngx.log(ngx.WARN, "Behavior challenge: ", self.ip, " score=", score,
-                    " reasons=", table.concat(reasons, ","))
-                self:recordRequest("Behavior Challenge", "")
-                self.count:addAttackCount("Behavior Challenge", self.ip, self.host, ngx.var.request_uri)
             end
             return
         end
@@ -636,6 +659,9 @@ function Waf:process()
 end
 
 if ngx and ngx.get_phase and ngx.get_phase() == "access" then
+    -- Refresh before constructing request-local thresholds from configuration.
+    if ensure_config_fresh then ensure_config_fresh() end
+    if ensure_lists_fresh then ensure_lists_fresh() end
     local myWaf = Waf:new()
     myWaf:process()
 end

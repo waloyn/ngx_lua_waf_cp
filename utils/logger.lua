@@ -1,5 +1,4 @@
 local concat = table.concat
-local newtab = table.new
 local timerat = ngx.timer.at
 
 local _M = {}
@@ -17,7 +16,7 @@ local function sanitizeHost(host)
     end
     local s = ngx.re.gsub(host, [=[[\\/:*?"<>|\x00-\x1f]]=], "_", "jo")
     s = ngx.re.gsub(s, [=[^[.\s]+|[.\s]+$]=], "", "jo")
-    if s == "" or s:match("^%.+$") then
+    if not s or #s > 128 or s == "" or s:match("^%.+$") then
         return "unknown"
     end
     return s
@@ -28,10 +27,13 @@ _M.sanitizeHost = sanitizeHost
 -- 模块级实例缓存：相同 host 复用同一 logger，让内部 batching 生效
 -- （require 缓存保证该表跨请求存活；多 worker 各自一份，无需共享）
 local loggers_by_host = {}
+local host_count = 0
 
 -- 创建/复用日志对象
 function _M:new(host)
     host = sanitizeHost(host)
+    local max_hosts = math.max(1, math.min(256, tonumber(WAF_CONFIG.log_max_hosts) or 64))
+    if not loggers_by_host[host] and host_count >= max_hosts then host = 'unknown' end
     local cached = loggers_by_host[host]
     if cached then
         return cached
@@ -42,7 +44,7 @@ function _M:new(host)
 
         buffered_size = 0,                 -- 当前缓冲区大小
         buffer_index = 0,                  -- 缓冲区索引
-        buffer_data = newtab(20000, 0),    -- 初始化一个新的表来存储缓冲数据
+        buffer_data = {},    -- 初始化一个新的表来存储缓冲数据
 
         host = host,                       -- 主机名（已清理非法字符）
         timer = false,                     -- 定时器
@@ -50,6 +52,7 @@ function _M:new(host)
 
     setmetatable(t, mt)
     loggers_by_host[host] = t
+    host_count = host_count + 1
     return t
 end
 
@@ -71,7 +74,7 @@ local function flushBuffer(self)
     local buffer = concat(self.buffer_data, "", 1, self.buffer_index)
     self.buffered_size = 0
     self.buffer_index = 0
-    self.buffer_data = newtab(20000, 0)
+    self.buffer_data = {}
 
     writeFile(self, buffer)
 end
@@ -111,6 +114,8 @@ end
 -- 记录日志
 function _M:log(msg)
     msg = tostring(msg)
+    local limit = math.max(1024, math.min(65536, tonumber(WAF_CONFIG.log_message_limit) or 8192))
+    if #msg > limit then ngx.log(ngx.WARN, 'oversized WAF log record dropped'); return false end
     local msg_len = #msg
     local len = msg_len + self.buffered_size
 
