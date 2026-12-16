@@ -466,9 +466,9 @@ exp_xxe = "on"            # XXE攻击检测
 
 
 # 请求限制
-body_max_size = 1048576   # 默认请求上限 1 MiB
-scan_max_size = 1048576   # Lua 实际扫描上限，超限拒绝
-file_scan_max_size = 262144 # 单文件专用扫描上限 256 KiB
+body_max_size = 5242880   # 请求上限 5 MiB（须与 http.conf 的 client_max_body_size 一致）
+scan_max_size = 5242880   # Lua 实际扫描上限，超限拒绝
+file_scan_max_size = 5242880 # 单文件专用扫描上限 5 MiB
 decode_max_count = 10     # 最大解码次数
 
 # CC防护

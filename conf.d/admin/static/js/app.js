@@ -1072,9 +1072,15 @@ createApp({
                     this.apiRequest('/api/read-file?file=whiteIp').catch(()=>''),
                     this.apiRequest('/api/read-file?file=whitehost').catch(()=>'')
                 ]);
-                this.listContents.blackIp = blacklist?.content || blacklist || '';
-                this.listContents.whiteIp = whitelist?.content || whitelist || '';
-                this.listContents.whitehost = hostlist?.content || hostlist || '';
+                // 空文件内容为空字符串，必须区分字符串与对象，否则整段响应体被赋给 v-model 后显示 [object Object]
+                const toText = (res) => {
+                    if (typeof res === 'string') return res;
+                    if (res && typeof res === 'object' && typeof res.content === 'string') return res.content;
+                    return '';
+                };
+                this.listContents.blackIp = toText(blacklist);
+                this.listContents.whiteIp = toText(whitelist);
+                this.listContents.whitehost = toText(hostlist);
             } catch (error) {
                 this.showToast('加载黑白名单失败', 'error');
             }

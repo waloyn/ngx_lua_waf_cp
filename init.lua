@@ -38,8 +38,8 @@ local function cleanLine(line)
 end
 
 -- 更新 package.path 以包含 utils 和 rules 目录（防重复追加）
-if not string.find(package.path, CURRENT_PATH .. "/utils/?.lua", 1, true) then
-    package.path = package.path .. ";" .. CURRENT_PATH .. "/utils/?.lua;" .. CURRENT_PATH .. "/rules/?.lua"
+if not string.find(package.path, CURRENT_PATH .. "utils/?.lua", 1, true) then
+    package.path = package.path .. ";" .. CURRENT_PATH .. "utils/?.lua;" .. CURRENT_PATH .. "rules/?.lua"
 end
 
 -- 加载配置文件
@@ -71,7 +71,7 @@ function load_config()
     end
     local limits = {
         cc_limit={1,100000}, cc_seconds={1,3600}, decode_max_count={1,32},
-        body_max_size={1,16777216}, scan_max_size={1,4194304}, file_scan_max_size={1,1048576},
+        body_max_size={1,16777216}, scan_max_size={1,16777216}, file_scan_max_size={1,16777216},
         log_max_hosts={1,256}, log_message_limit={1024,65536},
     }
     for key, bounds in pairs(limits) do

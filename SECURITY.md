@@ -60,13 +60,13 @@ proxy_ips = "10.0.0.10/32,10.0.0.11/32"
 默认值：
 
 ```ini
-body_max_size = 1048576
-scan_max_size = 1048576
-file_scan_max_size = 262144
+body_max_size = 5242880
+scan_max_size = 5242880
+file_scan_max_size = 5242880
 ```
 
 - 总读取预算为 body/scan 上限的较小值。超限拒绝，不截断后放行；临时文件最多读预算加 1 字节。
-- 原来的 50 MiB 默认限制已改为 1 MiB。大文件上传需要独立隔离上传服务与扫描器；单纯提高 `body_max_size` 不会提高 `scan_max_size`。
+- 原本的 50 MiB 默认限制曾收紧为 1 MiB；本项目按上传业务调整到 5 MiB。大文件上传仍需独立隔离上传服务与扫描器；单纯提高 `body_max_size` 不会提高 `scan_max_size`，`client_max_body_size` 也必须同步。
 - multipart 必须是明确的 CRLF 分段结构；重复参数、畸形段头、缺失结束分隔符、过多段拒绝处理。为减少解析差异，非空 preamble/epilogue 不支持。
 - 普通字段及文件元数据参与通用规则；完整有界文件正文参与专用 upload 规则。二进制正文不会套用所有通用 SQL/命令规则，避免随机字节误报，但也不构成杀毒/完整文件安全保证。
 - JSON 按解码后的键和值检测，包括 Unicode 转义。限制 16 层嵌套、2048 个访问节点；原文保留为补充扫描。
