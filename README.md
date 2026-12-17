@@ -327,6 +327,11 @@ session:{id}        # 带类型的用户和CSRF单记录（管理后台）
 
 ### 4. 日志系统
 
+#### 攻击日志正文留存
+- `log_body_limit = 2048`：攻击日志 `request_data` 保留的最大字节数，`0` 表示不记录正文
+- 正文原样留档便于人工核查；凭证类字段值统一脱敏为 `***(字节数)B`
+- 输出前截断并标注，二进制转义为 `\xNN`，保证日志一行一条
+
 #### 异步缓冲写入
 - 缓冲区大小: 4KB
 - 刷新超时: 1 秒
@@ -349,11 +354,17 @@ session:{id}        # 带类型的用户和CSRF单记录（管理后台）
     "http_method": "HTTP方法",
     "request_uri": "请求URI",
     "request_protocol": "协议版本",
-    "request_data": "请求数据",
+    "query_string": "查询串（敏感参数值脱敏）",
+    "request_data": "请求正文（保留现场便于人工核查，敏感字段值脱敏，超长截断）",
     "user_agent": "用户代理",
     "headers": {}
 }
 ```
+- `request_data` 最长 `log_body_limit` 字节（默认 2048，`0` 表示不记录正文），超出追加 `...(body truncated: N > M bytes)`；二进制字节转义为 `\xNN`
+- 敏感字段（password / pwd / token / secret / authorization / cookie 等，含 `access_token` 这类包含式键名）只保留键名，值落盘为 `***(字节数)B`；JSON 与 `k=v` 表单/查询串均适用
+- 每个请求至多一条现场记录：命中规则时 `attack_type` 为规则名；CC/行为/封禁类判定、或“可疑但未命中规则”时为 `Request Audited`；超限为 `Request size limit`
+- `Request Audited` 只在可疑请求上生成：非 GET/HEAD 的写请求，或探测路径（`/.env`、`/wp-admin` 等）/ 无 `Accept`、`Sec-Fetch-*` 的脚本客户端；正常 GET 页面导航不落档
+- `Request Audited` 只写日志、不计入攻击统计（`attack_other`/`attack_vuln_total` 等仅统计规则命中与 CC/行为判定）
 
 ### 5. 统计分析
 

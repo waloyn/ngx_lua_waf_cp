@@ -209,11 +209,22 @@ _M["deserialize"] = {
         { payload = "O:4:\"User\":2:{s:8:\"username\";s:5:\"admin\";s:8:\"is_admin\";b:1;}", pos = "body", note = "PHP 序列化对象注入" },
         { payload = "phar://uploads/avatar.jpg/test.txt", pos = "uri", note = "PHP Phar 反序列化触发" },
         { payload = "cPickle.loads(b\"cos\\nsystem\\n(S'whoami'\\ntR.\")", pos = "body", note = "Python Pickle 反序列化" },
-        { payload = "TypeNameHandling.All", pos = "body", note = ".NET JSON TypeNameHandling 反序列化" }
+        { payload = "TypeNameHandling.All", pos = "body", note = ".NET JSON TypeNameHandling 反序列化" },
+        { payload = [[require('node-serialize').unserialize(data)]], pos = "body", note = "Node.js 完整库名调用" },
+        { payload = [[require('serialize-javascript')(data)]], pos = "body", note = "Node.js 带连字符的完整库名" },
+        { payload = [[funcster.deserialize(data)]], pos = "body", note = "Funcster 完整库名调用" },
+        { payload = [[CrYo.parse(data)]], pos = "body", note = "Cryo 完整库名大小写变体" },
+        { payload = [[{"fn":"_$$ND_FUNC$$_function(){require('child_process').execSync('id')}()"}]], pos = "body", note = "Node.js 序列化函数执行载荷" },
+        { payload = [[{"fn":"_$$nd_func$$_function(){require('child_process').execSync('id')}()"}]], pos = "cookie", note = "Node.js 函数标记大小写变体" }
     },
     legitimate = {
         { payload = "{\"id\":1002,\"username\":\"developer\",\"roles\":[\"admin\",\"auditor\"]}", pos = "body", note = "标准合法 JSON 数据" },
-        { payload = "user_pref=theme_dark; session_timeout=3600", pos = "cookie", note = "常规 Cookie 键值对" }
+        { payload = "user_pref=theme_dark; session_timeout=3600", pos = "cookie", note = "常规 Cookie 键值对" },
+        { payload = "<queryCondition>Eu04CrYOxBQHKB7dBDEga/GXQn8Zet</queryCondition>", pos = "body", note = "Base64 内嵌 CrYO 不应匹配 Cryo 库名" },
+        { payload = "<queryCondition>Eu04cryoxBQHKB7dBDEga/GXQn8Zet</queryCondition>", pos = "body", note = "Base64 内嵌小写 cryo 不应匹配" },
+        { payload = "<queryCondition>Eu04CRYOxBQHKB7dBDEga/GXQn8Zet</queryCondition>", pos = "body", note = "Base64 内嵌大写 CRYO 不应匹配" },
+        { payload = "topic=cryogenic&name=my_funcster_data&package=node-serializer&tool=serialize-javascriptExtra", pos = "uri", note = "库名作为其他单词片段不应匹配" },
+        { payload = [=[<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema"><soap:Body><Query xmlns="http://tempuri.org/"><id>60fe0ae7-6f00-4519-baab-603b0c943e74</id><reportDll /><moduleID>Sale.MonthSaleTrack</moduleID><userNo>ZXY</userNo><queryCondition>H4sIAAAAAAAEAO1Yz0/bMBS+T9r/EIXLdmjTlh+TqjQIFYaqQUGiSGyXyk0MjZTYme2sZbdJk9AOE5PGTmjatAu3icO07bT/Bhj/xZzE+QVpS9OOA+IW+z1/7/uen/3cqot925JeQUJNjGpyuViSJcoAMoCFEazJ+5DKi9rDB2oT9pYBA1uQ8ZEkqX1apXoX2kAyjZocW2WJAyJak8VHtc+/u4w5VUXp9XrF3mwRkz2lUiqVlZ31tS0fI/S1qcFRarJLkECnBdvUCaZ4lxV0bFe5XyHwkn0eARNoQRsiJiFgwzSZwLfaoGKmJjPiwmh+m8K6Swhfu4Z1YEFhFtABOA/rWLDf2ndgNC8sXWzqULJNtKHrLuFCefZs0A9HLupgFxnQkBMLsxi32x6bdjvtNyx8bKfwpQuRft2YFaixLEuMI9VkbyUjJtqTJeVGS+vAYbxGMtan9d8MzduOKUHVMTJMj5qXogSmidhoQFUZnELfNij9vlEQGbm7exgb9H577+r26i5l2Ibkfofv5g5vuMxxWaBYNI6wXbzuFurN2931G6UlC2UTeI1uOlhPTWgZmcWYG63JP6eEt9J3CKR0etXeoKsEu04CrYOxBQHKB7dBDEga/GXQn8ZetDiVlunkkDrtwxOs8V9F8RNqEI4nxEUmDx7fA5w44HkoR+dsk5g2IPvP4P7Vp1l4jCyoM0ykvgNYtyYXFSV6TKUEe867XpmFnl7xKmmWAZvBBKNG3s6iGs81pysnfD38Bz1x57pdSYmOOZmqa4UYlLT/2yEYh+UQLmgsa6t+QptYVfhATIvuGAVTves+HqV6lDavKumJIHIqVFbgeii7sXzrsTumZfFJ2IF7JhoZXauUKguFcqVQXlAVfyKTTGlCMhAZY1B5MgUq4jAluLgUEjS6FrQXO89zxU9GVJOlf4scrgRV4xdNgsRcMn74WNDKqhJ9C5to/nE5N4GqhJNJH+/W0M5/f7188/Hsw/uLk1Ph5s8Lx7hXazorpiATppBl0Ic176LhbMVIGOOu6pFOjIIsXNGcnYNyZdwkzFwcfTl/e3j57fPMkCRETsMzkAIbLH8XWHSo/kpu/bNj6788/nl29H2E/shphP4k2AT6Z3PrL42t//zT6eXB4TDxgccI5RHMBLLn8sqeH1d10EK9K2ug6r8/Ts4Ofw1XDYoxUP7TPp97txfG1b1p6swlcIjss+M/F+8OhsuuL221HjW319akpS2psb60uvJ4on1fGJUAVUn8f/sPMx4ynfQVAAA=</queryCondition></Query></soap:Body></soap:Envelope>]=], pos = "body", note = "销售报表 SOAP gzip DataSet 原始误报回归" }
     }
 }
 

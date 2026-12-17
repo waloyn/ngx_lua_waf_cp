@@ -54,6 +54,60 @@ local function asyncLog(host, logStr)
     end
 end
 
+-- 日志脱敏：凭证类字段只保留名称，值打码并保留字节数（区分空值与随机串）；递归覆盖嵌套 JSON
+local SECRET_NAMES = { 'password', 'passwd', 'pwd', 'secret', 'token', 'apikey', 'authorization', 'cookie' }
+local SECRET_KEY = {}
+for _, name in ipairs(SECRET_NAMES) do SECRET_KEY[name] = true end
+local function isSecretKey(k)
+    k = string.lower(tostring(k))
+    if SECRET_KEY[k] then return true end
+    for _, name in ipairs(SECRET_NAMES) do
+        if k:find(name, 1, true) then return true end
+    end
+    return false
+end
+
+local redactSecrets
+redactSecrets = function(t)
+    local r = {}
+    for k, v in pairs(t) do
+        if isSecretKey(k) then
+            if type(v) == 'table' then
+                r[k] = '***(table)'
+            elseif type(v) == 'string' then
+                r[k] = '***(' .. #v .. 'B)'
+            else
+                r[k] = '***'
+            end
+        elseif type(v) == 'table' then
+            r[k] = redactSecrets(v)
+        else
+            r[k] = v
+        end
+    end
+    return r
+end
+
+-- Lua 模式匹配无 alternation，逐个敏感名做无回溯的字面扫描（含 -/_ 等分隔符变体由包含判断覆盖）
+local function redactFormSecrets(s)
+    if type(s) ~= 'string' or s == '' then return s or '' end
+    for _, name in ipairs(SECRET_NAMES) do
+        local init = 1
+        while true do
+            local from, to = s:find(name, init, true)
+            if not from or to > #s or s:sub(to + 1, to + 1) ~= '=' then break end
+            local vfrom, vto = s:find('[^&%s;,"\']*', to + 2)
+            if vfrom then
+                s = s:sub(1, to + 1) .. '***(' .. (vto - vfrom + 1) .. 'B)' .. s:sub(vto + 1)
+                init = to + 1
+            else
+                break
+            end
+        end
+    end
+    return s
+end
+
 local Waf = {}
 Waf.__index = Waf
 
@@ -186,6 +240,11 @@ function Waf:ret403(msg)
 end
 
 function Waf:recordRequest(rule, body)
+    -- 每请求只记录一条现场正文；但 Request Diagnostic 这类解析失败必须单独留存
+    if self._logged_body and rule ~= 'Request Diagnostic' then
+        return
+    end
+    self._logged_body = true
     local logTable = {
         request_id = self.request_id,
         attack_type = rule,
@@ -194,7 +253,8 @@ function Waf:recordRequest(rule, body)
         http_method = ngx.var.request_method,
         request_uri = (ngx.var.uri or '/'):sub(1, 2048),
         request_protocol = ngx.var.server_protocol,
-        request_data = '', -- bodies can contain passwords/tokens; do not persist by default
+        query_string = redactFormSecrets((ngx.var.args or ''):sub(1, 2048)),
+        request_data = self:auditBody(), -- 保留现场便于人工核查；敏感字段值已脱敏
         user_agent = (ngx.var.http_user_agent or ''):sub(1, 512),
         headers = {}
     }
@@ -231,12 +291,48 @@ function Waf:blockIp(attackCount)
     ngx.log(ngx.INFO, "Block IP: ", self.ip, " for ", self.block_timeout * attackCount, " seconds")
 end
 
+-- 无规则命中的请求只有“可疑”时才留档（Request Audited），否则正常业务请求会逐条写完整正文。
+-- 可疑 = 非 GET/HEAD（带 body 的写请求），或扫描器特征：探测路径 / 无 Accept、Sec-Fetch-* 的脚本客户端。
+local SUSPICIOUS_PATH = {
+    '/wp-admin', '/wp-login', 'xmlrpc.php', '/admin', 'phpmyadmin', '/cgi-bin',
+    '/.env', '/.git', '/.svn', '/server-status', '/actuator', '/swagger', '/console',
+}
+local function isSuspicious(self)
+    if ngx.req.get_method() ~= 'GET' and ngx.req.get_method() ~= 'HEAD' then
+        return true
+    end
+    local uri = ngx.var.uri or ''
+    local lower = uri:lower()
+    for _, prefix in pairs(SUSPICIOUS_PATH) do
+        if lower:find(prefix, 1, true) then return true end
+    end
+    -- 脚本化客户端：没有 Accept / Sec-Fetch-* 且 UA 非浏览器
+    if not behavior.header(self, 'accept') and not behavior.header(self, 'sec-fetch-mode') then
+        local ua = (ngx.var.http_user_agent or ''):lower()
+        if not ua:find('mozilla', 1, true) and not ua:find('curl', 1, true)
+            and not ua:find('python', 1, true) and not ua:find('go-http', 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function auditFallback(self)
+    if not self._logged_body and isSuspicious(self) then
+        self:recordRequest("Request Audited", "")
+    end
+end
+
 function Waf:inAttack(rule, body, level, desc, possibly)
     self:recordRequest(rule, body)
-    self.count:addAttackCount(rule, self.ip, self.host, ngx.var.request_uri)
+    -- Request Audited 是现场留档，不是攻击判定；计入攻击统计会把“其他攻击”刷成噪声
+    if rule ~= 'Request Audited' then
+        self.count:addAttackCount(rule, self.ip, self.host, ngx.var.request_uri)
+    end
 
     -- 监控模式下仅记录日志与统计，不拦截请求
     if WAF_CONFIG["mode"] == "monitor" then
+        auditFallback(self)
         return false
     end
 
@@ -268,8 +364,27 @@ function Waf:inAttack(rule, body, level, desc, possibly)
 end
 
 function Waf:isBigRequest()
-    local body_size = self:calculateRequestSize()
     local max_body_size = tonumber(WAF_CONFIG["body_max_size"]) or (1024 * 1024)
+    -- 非 monitor 模式：优先用 Content-Length 判定。超大上传声明即拒绝，不把 5MiB 读进 Lua
+    -- 只为算长度（body 读取失败时 attack() 仍按 413 处理，不会静默放行）。
+    if WAF_CONFIG["mode"] ~= "monitor" then
+        local size = 0
+        for k, v in pairs(self.headers) do
+            size = size + #k
+            if type(v) == "table" then
+                for _, vv in ipairs(v) do size = size + #vv end
+            else
+                size = size + #v
+            end
+        end
+        size = size + (tonumber(ngx.var.content_length) or 0) + #ngx.var.request_method + #(ngx.var.request_uri or "")
+        if size <= max_body_size then
+            return false
+        end
+        return size
+    end
+    -- monitor 模式只记录不拦截，必须实测 chunked body 长度
+    local body_size = self:calculateRequestSize()
     if body_size > max_body_size then
         return true
     end
@@ -375,6 +490,37 @@ function Waf:handleCC(reason, detail)
         self.count:addAttackCount("cc", self.ip, self.host, ngx.var.request_uri)
     end
     self:retStatus(429, "CC Attack")
+end
+
+-- 审计/日志用正文：默认保留现场（便于人工核查），敏感字段值脱敏，二进制转义，超长截断并标注。
+-- 同一请求只计算一次：recordRequest 可能被多次调用（规则命中 + 封禁计数 + CC 记录）。
+function Waf:auditBody()
+    if self._audit_body ~= nil then
+        return self._audit_body
+    end
+    local raw = self:_getRawBody()
+    if raw == nil then
+        self._audit_body = '[body unreadable: ' .. tostring(self._raw_body_error) .. ']'
+        return self._audit_body
+    end
+    local limit = tonumber(WAF_CONFIG.log_body_limit) or 2048
+    local truncated = #raw > limit and ('...(body truncated: ' .. #raw .. ' > ' .. limit .. ' bytes)') or ''
+    local text = limit > 0 and raw:sub(1, limit) or ''
+
+    local ok, decoded = pcall(cjson.decode, raw)
+    if ok and decoded ~= nil then
+        local encoded = cjson.encode(redactSecrets(decoded))
+        if encoded then
+            self._audit_body = encoded .. truncated
+            return self._audit_body
+        end
+    end
+
+    -- 非 JSON：按表单/查询串脱敏，再把不可打印字节转义，保证日志行结构不被破坏
+    self._audit_body = (string.gsub(redactFormSecrets(text), '[^\32-\126\t]', function(c)
+        return string.format('\\x%02X', string.byte(c))
+    end)) .. truncated
+    return self._audit_body
 end
 
 -- 读取并缓存请求 body（一次性）：避免 attack 和 calculateRequestSize 重复 read_body + io.open
@@ -647,12 +793,15 @@ function Waf:process()
         end
     end
 
-    if self:isBigRequest() then
-        ngx.log(ngx.WARN, "Big request: ", self.ip)
-        if not is_monitor then
-            self:ret403("Request body is too large")
-            return
-        end
+    local oversize = self:isBigRequest()
+    if oversize and not is_monitor then
+        ngx.log(ngx.WARN, "Big request: ", self.ip, " declared size ", oversize)
+        self:recordRequest("Request size limit", "")
+        self:ret403("Request body is too large")
+        return
+    end
+    if oversize then
+        ngx.log(ngx.WARN, "Big request (monitor): ", self.ip)
     end
 
     self:attack()

@@ -25,7 +25,8 @@ def table(value):
     if isinstance(value, str): return value.encode()
     if value is None: return L.globals().NULL
     return value
-p = C.CDLL(ctypes.util.find_library('pcre2-8'))
+# Windows has no pcre2-8 in the system library path; PCRE2_LIB may point at a pcre2-8.dll directly.
+p = C.CDLL(os.environ.get('PCRE2_LIB') or ctypes.util.find_library('pcre2-8'))
 p.pcre2_compile_8.argtypes = [C.c_char_p,C.c_size_t,C.c_uint32,C.POINTER(C.c_int),C.POINTER(C.c_size_t),C.c_void_p]
 p.pcre2_compile_8.restype = C.c_void_p
 p.pcre2_match_data_create_from_pattern_8.argtypes = [C.c_void_p,C.c_void_p]
@@ -60,6 +61,21 @@ def json_decode(s):
 L.globals().ROOT = str(ROOT).encode()+b'/'
 L.globals().py_match = match
 L.globals().py_gsub = gsub
+def _to_py(v):
+    if isinstance(v, dict) or isinstance(v, list):
+        return v
+    if hasattr(v, 'items'):
+        keys = list(v.keys())
+        if keys and all(isinstance(k, int) for k in keys) and sorted(keys) == list(range(1, len(keys) + 1)):
+            return [_to_py(v[k]) for k in keys]
+        return {(k.decode('utf-8') if isinstance(k, bytes) else k): _to_py(val) for k, val in v.items()}
+    if isinstance(v, bytes):
+        return v.decode('utf-8', 'replace')
+    return v
+def py_encode(v):
+    try: return json.dumps(_to_py(v)).encode()
+    except (TypeError, ValueError): return None
+L.globals().py_encode = py_encode
 L.globals().py_decode = lambda s: re.sub(rb'%([0-9a-fA-F]{2})',lambda m:bytes([int(m.group(1),16)]),s).replace(b'+',b' ')
 L.globals().py_md5 = lambda s: hashlib.md5(s).hexdigest().encode()
 L.globals().py_hmac = lambda key,s: hmac.digest(key,s,'sha1')
@@ -97,7 +113,7 @@ ngx={req={get_headers=function()return headers end,get_method=function()return m
  timer={at=function()return true end},today=function()return '2026-12-15' end,localtime=function()return '2026-12-15 12:00:00' end,HTTP_FORBIDDEN=403,HTTP_NOT_FOUND=404}
 ngx.unescape_uri=function(s)return py_decode(s)end
 ngx.re.find=function(s,p,o)local m,e=ngx.re.match(s,p,o);if m then return 1,1 end;return nil,nil,e end
-package.preload['cjson.safe']=function()return {null=NULL,encode=function(v)encoded=v;return '{}' end,decode=function(s)return py_json(s)end}end
+package.preload['cjson.safe']=function()return {null=NULL,encode=function(v)encoded=v;return py_encode(v) end,decode=function(s)return py_json(s)end}end
 package.preload['resty.openssl.kdf']=function()return {PBKDF2=1,derive=function(o)return py_kdf(o)end}end
 reset()
 require('localFile').ensureDirExists=function()return true end
@@ -137,9 +153,16 @@ test('P1 all shipped rules load as pure data',"local n=0;for file in io.popen('l
 test('P1 rule loader rejects executable code, loops, bytecode',"local r=require'rule_loader';assert(r.parse('if os then REVIEW_MARKER=true end return {rules={}}')==nil);assert(r.parse('while true do end')==nil);assert(r.parse(string.dump(function()return {} end))==nil);assert(REVIEW_MARKER==nil)")
 test('P1 rule loader rejects invalid schema and regex',"local r=require'rule_loader';assert(r.parse('return {position=\"bad\",rules={}}')==nil);assert(r.parse('return {position=\"uri\",rules={{pattern=\"[\",name=\"bad\"}}}')==nil)")
 test('P1 logger cache has bounded host cardinality',"package.loaded.logger=nil;WAF_CONFIG.log_max_hosts=4;local l=require'logger';local unique={};for i=1,1000 do unique[l:new('host'..i)]=true end;local n=0;for _ in pairs(unique)do n=n+1 end;assert(n<=5);local instance=l:new('x');assert(next(instance.buffer_data)==nil);assert(instance:log(string.rep('x',65537))==false)")
-test('P1 logs redact credentials and request bodies',"headers={cookie='session-secret',authorization='Bearer secret',['x-api-key']='secret',accept='text/html'};body='password=secret';local w=require'waf':new();w:recordRequest('XSS',body);assert(encoded.request_data=='' and encoded.headers.cookie==nil and encoded.headers.authorization==nil and encoded.headers['x-api-key']==nil)")
+test('P1 logs redact credentials but keep bodies for review',"headers={cookie='session-secret',authorization='Bearer secret',['x-api-key']='secret',accept='text/html'};ngx.var.args='q=1&token=abc';body='username=bob&password=secret';local w=require'waf':new();w:recordRequest('XSS','');assert(encoded.request_data=='username=bob&password=***(6B)' and encoded.query_string=='q=1&token=***(3B)' and encoded.headers.cookie==nil and encoded.headers.authorization==nil and encoded.headers['x-api-key']==nil)")
+test('P1 JSON body is redacted and bounded in logs',r'''body='{"user":"bob","password":"s3cr3t","nested":{"access_token":"abcdef"}}';local w=require'waf':new();w:recordRequest('XSS','');assert(encoded.request_data:find('bob',1,true) and encoded.request_data:find('s3cr3t',1,true)==nil and encoded.request_data:find('abcdef',1,true)==nil and encoded.request_data:find('password',1,true))''')
+test('P1 audit body is truncated and binary-safe',r'''body='a\0b'..string.rep('x',50);WAF_CONFIG.log_body_limit=10;local w=require'waf':new();w:recordRequest('XSS','');assert(encoded.request_data:find('\\x00',1,true) and encoded.request_data:find('body truncated',1,true) and #encoded.request_data<200)''')
+test('P1 audited non-hit is logged but never counted as attack',"local w=require'waf':new();local records,attacks={},0;local record=w.recordRequest;w.recordRequest=function(self,r,b) records[#records+1]=r;return record(self,r,b) end;w.count={addAttackCount=function()attacks=attacks+1 end};w:attack();assert(#records==1 and records[1]=='Request Audited' and attacks==0);w:inAttack('SQL Injection','','high','',1);assert(attacks==1)")
+test('P1 quiet GET navigation is not audited',"headers={accept='text/html',['user-agent']='Mozilla/5.0 (Windows NT 10.0; Win64; x64)'};ngx.var.uri='/index.html';local w=require'waf':new();local records={};local record=w.recordRequest;w.recordRequest=function(self,r,b) records[#records+1]=r;return record(self,r,b) end;w:attack();assert(#records==0)")
+test('P1 suspicious requests are audited without inflating attack stats',"local cases={{method='POST',headers={['content-type']='text/xml'},uri='/soap/svc.asmx'},{method='GET',headers={},uri='/nothing'}};for _,c in ipairs(cases) do body='x';method=c.method;headers=c.headers;ngx.var.uri=c.uri;local w=require'waf':new();local records,attacks={},0;local record=w.recordRequest;w.recordRequest=function(self,r,b) records[#records+1]=r;return record(self,r,b) end;w.count={addAttackCount=function()attacks=attacks+1 end};w:attack();assert(#records==1 and records[1]=='Request Audited' and attacks==0) end")
+test('P1 scanner path is audited',"method='GET';headers={['user-agent']='Mozilla/5.0',accept='text/html'};ngx.var.uri='/.env';local w=require'waf':new();local records={};local record=w.recordRequest;w.recordRequest=function(self,r,b) records[#records+1]=r;return record(self,r,b) end;w:attack();assert(#records==1 and records[1]=='Request Audited')")
+test('P1 one audit record per request, no duplicate',"body='UNION SELECT';method='POST';local raw=assert(require'rule_loader'.read(ROOT..'rules/sqli.lua'));RULE_FILES.sqli={name=raw.name,positions={'body'},rules=raw.rules};local w=require'waf':new();local records={};local record=w.recordRequest;w.recordRequest=function(self,r,b) records[#records+1]=r;return record(self,r,b) end;local ok,e=pcall(function()w:attack()end);assert(not ok and e.exit==403);assert(#records==1 and records[1]:find('Sql Injection',1,true))")
 test('P2 Content-Length and chunked reads are bounded',"local r=require'request';ngx.var.content_length='5';body='12345';assert(r.readBody(4)==nil);ngx.var.content_length=nil;assert(r.readBody(4)==nil);assert(r.readBody(5)=='12345')")
-test('P2 challenge denial is counted before terminating exit',"WAF_CONFIG.cc_challenge='js';headers.accept='text/html';local w=require'waf':new();local denied,attacks=0,0;w.count={addChallengeCount=function()end,addReqDenyCount=function()denied=denied+1 end,addAttackCount=function()attacks=attacks+1 end};local ok,e=pcall(function()w:handleCC('cc','limit')end);assert(not ok and e.exit==403 and denied==1 and attacks==1)")
+test('P2 challenge denial is counted before terminating exit',"WAF_CONFIG.cc_challenge='js';headers.accept='text/html';local w=require'waf':new();local denied,attacks=0,0;local ok,e=pcall(function()w.count={addChallengeCount=function()end,addReqDenyCount=function()denied=denied+1 end,addAttackCount=function()attacks=attacks+1 end};w:handleCC('cc','limit')end);assert(not ok and e.exit==403 and denied==1 and attacks==1)")
 test('P2 non-navigation CC denial is counted once',"local w=require'waf':new();local denied=0;w.count={addReqDenyCount=function()denied=denied+1 end,addAttackCount=function()end};local ok,e=pcall(function()w:handleCC('cc','limit')end);assert(not ok and e.exit==429 and denied==1)")
 test('P2 classification ignores URI and distinguishes NoSQL',"local c=require'count';local _,key,_,cc=c.classifyAttack('XSS - Script Tag Injection','/account');assert(key=='xss' and not cc);_,key=c.classifyAttack('NoSQL Injection','/');assert(key=='nosql')")
 test('P2 active session is refreshed before response exit',"WAF_CONFIG.admin_password_hash=TEST_HASH;local a=require'auth';local id=a.authenticate('admin','a-secure-test-password');ngx.var.cookie_session_id=id;clock=4500;ngx.var.uri='/api/read-file';query={file='waf.conf'};pcall(require'router'.handle);assert(encoded.code==200);clock=5000;assert(a.validateSession())")

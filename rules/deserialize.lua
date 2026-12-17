@@ -103,7 +103,8 @@ local _M = {
         },
         -- Node.js 反序列化
         {
-            pattern = [[node-serialize|serialize-javascript|funcster|cryo|_\$\$ND_FUNC\$\$_]],
+            -- 库名仅匹配完整单词，避免 gzip/Base64 业务数据内嵌 CrYO 等片段误报。
+            pattern = [[\b(?:node-serialize|serialize-javascript|funcster|cryo)\b|_\$\$ND_FUNC\$\$_]],
             name = "Node.js Deserialization",
             confidence = 3
         }
