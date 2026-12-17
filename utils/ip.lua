@@ -71,30 +71,113 @@ function _M.isValidIPv4(ip)
     return true
 end
 
--- 校验是否为合法的 IPv6 地址
+local function parse_ipv4_v6(s)
+    if not _M.isValidIPv4(s) then return nil end
+    local a, b, c, d = s:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+    a, b, c, d = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
+    return { a * 256 + b, c * 256 + d }
+end
+
+local function split_v6_groups(part, allow_v4)
+    local out = {}
+    if part == '' then return out end
+    local items, start = {}, 1
+    while true do
+        local d = part:find(':', start, true)
+        if not d then
+            items[#items + 1] = part:sub(start)
+            break
+        end
+        items[#items + 1] = part:sub(start, d - 1)
+        start = d + 1
+    end
+    for i = 1, #items do
+        local item = items[i]
+        if item == '' then return nil end
+        if item:find('.', 1, true) then
+            if not allow_v4 or i ~= #items then return nil end
+            local v4 = parse_ipv4_v6(item)
+            if not v4 then return nil end
+            out[#out + 1] = v4[1]
+            out[#out + 1] = v4[2]
+        else
+            if #item > 4 or not item:match('^[a-fA-F0-9]+$') then return nil end
+            out[#out + 1] = tonumber(item, 16)
+        end
+    end
+    return out
+end
+
+local function parse_ipv6(s)
+    if type(s) ~= 'string' or #s < 2 or #s > 45 or not s:find(':', 1, true) then return nil end
+    if s:find('[^a-fA-F0-9:.]') then return nil end
+    local pos = s:find('::', 1, true)
+    local lgroups, rgroups, compressed
+    if pos then
+        if s:find('::', pos + 2, true) then return nil end
+        lgroups = split_v6_groups(s:sub(1, pos - 1), false)
+        rgroups = split_v6_groups(s:sub(pos + 2), true)
+        if not lgroups or not rgroups then return nil end
+        compressed = true
+    else
+        lgroups = split_v6_groups(s, true)
+        if not lgroups then return nil end
+        rgroups = {}
+        compressed = false
+    end
+    local total = #lgroups + #rgroups
+    if compressed then
+        if total > 7 then return nil end
+    elseif total ~= 8 then
+        return nil
+    end
+    return lgroups, rgroups, compressed
+end
+
+local function ipv6_groups_to_hex(lgroups, rgroups, compressed)
+    local groups = {}
+    for _, g in ipairs(lgroups) do groups[#groups + 1] = g end
+    if compressed then
+        for _ = 1, 8 - #lgroups - #rgroups do groups[#groups + 1] = 0 end
+    end
+    for _, g in ipairs(rgroups) do groups[#groups + 1] = g end
+    local out = {}
+    for i = 1, #groups do out[i] = string.format('%04x', groups[i]) end
+    return table.concat(out)
+end
+
+local function ipv6_to_hex(s)
+    local l, r, c = parse_ipv6(s)
+    if not l then return nil end
+    return ipv6_groups_to_hex(l, r, c)
+end
+
+local function ipv6_prefix_equal(a, b, prefix)
+    local full = math.floor(prefix / 4)
+    if full > 0 and a:sub(1, full) ~= b:sub(1, full) then return false end
+    local rem = prefix % 4
+    if rem == 0 then return true end
+    local av = tonumber(a:sub(full + 1, full + 1), 16) or 0
+    local bv = tonumber(b:sub(full + 1, full + 1), 16) or 0
+    local shift = 4 - rem
+    return math.floor(av / (2 ^ shift)) == math.floor(bv / (2 ^ shift))
+end
+
+-- 校验是否为合法的 IPv6 地址（严格组数、单次 ::、仅末尾可嵌入 IPv4）
 function _M.isValidIPv6(ip)
-    if type(ip) ~= "string" or #ip < 2 or #ip > 45 then
-        return false
-    end
-    -- 必须包含冒号
-    if not find(ip, ":", 1, true) then
-        return false
-    end
-    -- 仅允许十六进制字符和冒号（以及末尾可能的 IPv4 映射形式）
-    if not ip:match("^[a-fA-F0-9:]+$") and not ip:match("^[a-fA-F0-9:]+:%d+%.%d+%.%d+%.%d+$") then
-        return false
-    end
-    -- "::" 压缩最多只能出现一次
-    local _, double_colon_count = ip:gsub("::", "")
-    if double_colon_count > 1 then
-        return false
-    end
-    return true
+    return parse_ipv6(ip) ~= nil
 end
 
 -- 校验是否为合法有效 IP (IPv4 或 IPv6)
 function _M.isValidIP(ip)
     return _M.isValidIPv4(ip) or _M.isValidIPv6(ip)
+end
+
+-- 归一化 IPv6 文本表示（压缩/大小写/省略零差异统一为 32 位十六进制）；IPv4 原样返回
+function _M.normalizeIP(ip)
+    if type(ip) ~= 'string' then return nil end
+    if _M.isValidIPv4(ip) then return ip end
+    return ipv6_to_hex(ip)
 end
 
 -- 清洗并验证单个 IP 字符串（支持剥离端口号、方括号及单双引号）
@@ -111,13 +194,13 @@ function _M.cleanAndValidateIP(raw)
     end
 
     -- 检查 IPv6 带方括号和端口: [2001:db8::1]:8080
-    local ipv6_port = raw:match("^%[([a-fA-F0-9:]+)%]:%d+$")
+    local ipv6_port = raw:match("^%[([^%]]+)%]:%d+$")
     if ipv6_port and _M.isValidIPv6(ipv6_port) then
         return ipv6_port
     end
 
     -- 检查 IPv6 方括号形式: [2001:db8::1]
-    local ipv6_bracket = raw:match("^%[([a-fA-F0-9:]+)%]$")
+    local ipv6_bracket = raw:match("^%[([^%]]+)%]$")
     if ipv6_bracket and _M.isValidIPv6(ipv6_bracket) then
         return ipv6_bracket
     end
@@ -208,7 +291,7 @@ function _M.parseIpList(raw)
                     count = count + 1
                 end
             elseif _M.isValidIP(item) then
-                ips[item] = true
+                ips[_M.normalizeIP(item) or item] = true
                 count = count + 1
             end
         end
@@ -224,7 +307,7 @@ function _M.isIpInList(ip, parsedList)
     if not ip or not parsedList then
         return false
     end
-    if parsedList.ips and parsedList.ips[ip] then
+    if parsedList.ips and (parsedList.ips[ip] or parsedList.ips[_M.normalizeIP(ip) or ip]) then
         return true
     end
     if parsedList.cidrs and #parsedList.cidrs > 0 then
@@ -351,6 +434,14 @@ function _M.isPrivateIP(ip)
         end
     end
 
+    local hex = ipv6_to_hex(ip)
+    if hex then
+        if hex == '00000000000000000000000000000001' then return true end
+        local first = tonumber(hex:sub(1, 2), 16)
+        local second = tonumber(hex:sub(3, 4), 16)
+        if first == 0xfc or first == 0xfd then return true end
+        if first == 0xfe and second and second >= 0x80 and second <= 0xbf then return true end
+    end
     return false
 end
 
@@ -379,43 +470,59 @@ function _M.number2ip(number)
     return string.format("%d.%d.%d.%d", o1, o2, o3, o4)
 end
 
--- 解析 CIDR 为数值区间（O(1) 空间，支持 /0 ~ /32 任意网段，避免展开成百万级字符串导致 OOM）
+-- 解析 CIDR：IPv4 使用数值区间，IPv6 使用规范化 32 位十六进制前缀比较
 function _M.parseCidrRange(cidr)
     if type(cidr) ~= "string" then
         return nil
     end
-    local ip, prefix_str = cidr:match("^(%d+%.%d+%.%d+%.%d+)/(%d+)$")
+    local ip_str, prefix_str = cidr:match("^([^/]+)/(%d+)$")
+    if not ip_str then return nil end
     local prefix = tonumber(prefix_str)
-    if not ip or not prefix or prefix < 0 or prefix > 32 then
-        return nil
+    if _M.isValidIPv4(ip_str) then
+        if not prefix or prefix < 0 or prefix > 32 then return nil end
+        local ip_num = _M.ip2number(ip_str)
+        if not ip_num then return nil end
+        local size = 2 ^ (32 - prefix)
+        local start_ip = math.floor(ip_num / size) * size
+        return {
+            cidr = cidr,
+            family = 'v4',
+            start_ip = start_ip,
+            end_ip = start_ip + size - 1,
+            count = size
+        }
     end
-    local ip_num = _M.ip2number(ip)
-    if not ip_num then
-        return nil
+    if _M.isValidIPv6(ip_str) then
+        if not prefix or prefix < 0 or prefix > 128 then return nil end
+        local hex = ipv6_to_hex(ip_str)
+        if not hex then return nil end
+        return {
+            cidr = cidr,
+            family = 'v6',
+            prefix = prefix,
+            network = hex
+        }
     end
-    local size = 2 ^ (32 - prefix)
-    local start_ip = math.floor(ip_num / size) * size
-    local end_ip = start_ip + size - 1
-    return {
-        cidr = cidr,
-        start_ip = start_ip,
-        end_ip = end_ip,
-        count = size
-    }
+    return nil
 end
 
--- 判断 IP 是否落在任一 CIDR 数值区间内
+-- 判断 IP 是否落在任一 CIDR 区间内（IPv4 / IPv6）
 function _M.isIpInCidrs(ip, cidrRanges)
     if not ip or not cidrRanges or #cidrRanges == 0 then
         return false
     end
     local ip_num = _M.ip2number(ip)
-    if not ip_num then
+    local ip_hex = ipv6_to_hex(ip)
+    if not ip_num and not ip_hex then
         return false
     end
     for i = 1, #cidrRanges do
         local r = cidrRanges[i]
-        if ip_num >= r.start_ip and ip_num <= r.end_ip then
+        if r.family == 'v6' then
+            if ip_hex and ipv6_prefix_equal(ip_hex, r.network, r.prefix) then
+                return true
+            end
+        elseif ip_num and r.start_ip and ip_num >= r.start_ip and ip_num <= r.end_ip then
             return true
         end
     end
@@ -428,9 +535,9 @@ function _M.parseCidr(cidr)
     if not range then
         return {}
     end
-    if range.count > 256 then
+    if not range.count or range.count > 256 then
         if ngx and ngx.log and ngx.WARN then
-            ngx.log(ngx.WARN, "parseCidr: CIDR block too large to expand into individual IPs: ", cidr)
+            ngx.log(ngx.WARN, "parseCidr: CIDR block too large or IPv6 cannot expand: ", cidr)
         end
         return {}
     end

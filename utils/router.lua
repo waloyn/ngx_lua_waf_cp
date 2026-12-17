@@ -47,6 +47,12 @@ local function getRequestBody()
     return decoded
 end
 
+-- 归一化 query 参数：重复参数在 ngx.req.get_uri_args() 中是 table，避免把 table 当字符串使用导致 500
+local function argString(v)
+    if type(v) == 'string' then return v end
+    return nil
+end
+
 -- 检查用户认证
 local function checkAuth()
     if not auth.validateSession() then
@@ -120,7 +126,7 @@ function _M.handle()
     -- 统计数据接口
     if uri == "/api/stats" and method == "GET" then
         local args = ngx.req.get_uri_args()
-        local period = args and args.period
+        local period = args and argString(args.period)
         local stats = api.getStats(period)
         response(stats)
     elseif uri == "/api/stats/attack_distribution" and method == "GET" then
@@ -224,9 +230,10 @@ function _M.handle()
     elseif uri == "/api/logs" then
         if method == "GET" then
             local args = ngx.req.get_uri_args()
-            local host = args.host or "127.0.0.1"
-            local date = args.date or ngx.today()
-            local limit = tonumber(args.limit) or 100
+            local host = args and argString(args.host) or "127.0.0.1"
+            local date = args and argString(args.date) or ngx.today()
+            local limit_arg = args and argString(args.limit)
+            local limit = limit_arg and tonumber(limit_arg) or 100
             local logs = api.getLogs(host, date, limit)
             response(logs)
         end
@@ -235,15 +242,16 @@ function _M.handle()
     elseif uri == "/api/read-file" then
         if method == "GET" then
             local args = ngx.req.get_uri_args()
-            if not args.file then
+            local fileName = args and argString(args.file)
+            if not fileName then
                 response({ message = "Missing file parameter" }, 400)
                 return
             end
-            local content = api.readFile(args.file)
+            local content = api.readFile(fileName)
             if content then
                 response({ content = content })
             else
-                response({ message = "File not found or access denied: " .. tostring(args.file) }, 404)
+                response({ message = "File not found or access denied: " .. tostring(fileName) }, 404)
             end
         end
 

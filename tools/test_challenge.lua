@@ -422,6 +422,29 @@ test("JS 挑战答案校验（正确/错误）", function()
     assert(not challenge.is_passed(ctx3), "cookie should be ip bound")
 end)
 
+test("cc_challenge_ttl=0 不签发通行 Cookie", function()
+    reset()
+    ngx_stub.req._headers = browser_headers()
+    local old_ttl, old_delay = WAF_CONFIG.cc_challenge_ttl, WAF_CONFIG.cc_challenge_delay
+    WAF_CONFIG.cc_challenge_ttl = 0
+    WAF_CONFIG.cc_challenge_delay = 1
+    local ctx = ctx_new()
+    local ok, err = pcall(function()
+        challenge.issue(ctx, { type = "redirect", orig = "/index.html" })
+    end)
+    if not ok and not (type(err) == "table" and err.__exit) then error(err) end
+    local id = get_challenge_id()
+    assert(id, "no challenge id")
+    ngx_stub.now = function() return os.time() + 10 end
+    local r = do_verify(id, "wait")
+    assert(r.redirect and r.redirect.code == 303, "verify should still redirect")
+    local cookie = r.headers["Set-Cookie"] or ""
+    assert(not cookie:find("nova_waf_pass=", 1, true), "ttl=0 must not issue pass cookie")
+    ngx_stub.var.http_cookie = "nova_waf_pass=1.a.b"
+    assert(not challenge.is_passed(ctx_new()), "ttl=0 must not accept pass cookie")
+    WAF_CONFIG.cc_challenge_ttl, WAF_CONFIG.cc_challenge_delay = old_ttl, old_delay
+end)
+
 test("验证提交缺少挑战或被篡改时拒绝", function()
     reset()
     local r = do_verify("deadbeef", "0")

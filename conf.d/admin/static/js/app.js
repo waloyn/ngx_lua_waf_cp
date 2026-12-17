@@ -1057,8 +1057,8 @@ createApp({
         },
         async reloadConfig() {
             try {
-                await this.apiRequest('/api/reload-config', { method: 'POST' });
-                this.showToast('WAF 配置已成功重载', 'success');        
+                const result = await this.apiRequest('/api/reload-config', { method: 'POST' });
+                this.showToast((result && result.message) || 'WAF 配置已成功重载', 'success');
             } catch (error) {
                 this.showToast('重载失败: ' + error.message, 'error');
             }

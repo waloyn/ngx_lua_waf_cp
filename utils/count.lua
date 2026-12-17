@@ -5,6 +5,19 @@ _M.__index = _M
 -- 动态统计键默认 TTL（24 小时），防止恶意扫描随机 Referer/Host 撑爆 nova_waf_count 共享内存
 local DYNAMIC_KEY_TTL = 86400
 
+-- 按前缀限制动态统计键基数：超出后归入 <prefix>overflow，防止随机 Host/Referer/IP 撑爆统计字典
+local function dynamicKey(self, prefix, value)
+    local key = prefix .. value
+    if self.cache:cacheGet(key) ~= nil then return key end
+    local cap = math.max(16, math.min(65536, tonumber(WAF_CONFIG and WAF_CONFIG.max_dynamic_keys) or 2048))
+    local counter = "__dyn_count_" .. prefix
+    local n = tonumber(self.cache:cacheGet(counter) or 0)
+    if n >= cap then return prefix .. "overflow" end
+    local new = self.cache:cacheIncr(counter, 1, DYNAMIC_KEY_TTL)
+    if not new or tonumber(new) > cap then return prefix .. "overflow" end
+    return key
+end
+
 -- 创建新的统计对象
 function _M:new()
     local t = {
@@ -94,19 +107,19 @@ function _M:addReqCount(ip)
     -- 进行访问域名分析（截断超长异常 Host 并设置 TTL 防共享内存耗尽）
     local host = ngx.var.host
     if host and #host > 0 and #host <= 128 then
-        self:Incr("host_" .. host, DYNAMIC_KEY_TTL)
+        self:Incr(dynamicKey(self, "host_", host), DYNAMIC_KEY_TTL)
     end
 
     -- 进行来源分析（仅提取 Referer 域名部分或截断至 128 字符，防随机 URL 撑爆字典）
     local referer = ngx.var.http_referer
     if referer and #referer > 0 then
         local ref_host = referer:match("^https?://([^/]+)") or referer:sub(1, 128)
-        self:Incr("referer_" .. ref_host, DYNAMIC_KEY_TTL)
+        self:Incr(dynamicKey(self, "referer_", ref_host), DYNAMIC_KEY_TTL)
     end
 
     -- 进行IP来源分析
     if ip and #ip <= 64 then
-        self:Incr("ip_" .. ip, DYNAMIC_KEY_TTL)
+        self:Incr(dynamicKey(self, "ip_", ip), DYNAMIC_KEY_TTL)
     end
 end
 
@@ -213,6 +226,9 @@ _M.classifyAttack = classifyAttack
 
 -- 记录攻击类型分布及多维指标
 function _M:addAttackCount(ruleName, ip, host, uri)
+    if ruleName == 'Request Audited' then
+        return
+    end
     if not ruleName then
         self:Incr("attack_other")
         return
@@ -236,19 +252,19 @@ function _M:addAttackCount(ruleName, ip, host, uri)
         self:Incr("attack_cc_total")
         self:Incr("cc_hour_" .. hour, DYNAMIC_KEY_TTL)
         if ip and #ip <= 64 then
-            self:Incr("cc_ip_" .. ip, DYNAMIC_KEY_TTL)
+            self:Incr(dynamicKey(self, "cc_ip_", ip), DYNAMIC_KEY_TTL)
         end
     else
         self:Incr("attack_vuln_total")
         self:Incr("vuln_hour_" .. hour, DYNAMIC_KEY_TTL)
         if ip and #ip <= 64 then
-            self:Incr("vuln_ip_" .. ip, DYNAMIC_KEY_TTL)
+            self:Incr(dynamicKey(self, "vuln_ip_", ip), DYNAMIC_KEY_TTL)
         end
     end
 
     -- 5. 恶意 IP 统计与地理归属统计
     if ip and #ip <= 64 then
-        self:Incr("attacker_ip_" .. ip, DYNAMIC_KEY_TTL)
+        self:Incr(dynamicKey(self, "attacker_ip_", ip), DYNAMIC_KEY_TTL)
         local ok, ipUtil = pcall(require, "ip")
         if ok and ipUtil and ipUtil.getIPLocation then
             local loc = ipUtil.getIPLocation(ip)
@@ -262,41 +278,61 @@ function _M:addAttackCount(ruleName, ip, host, uri)
 
     -- 6. 受攻击 HOST 统计
     if host and #host > 0 and #host <= 128 then
-        self:Incr("attack_host_" .. host, DYNAMIC_KEY_TTL)
+        self:Incr(dynamicKey(self, "attack_host_", host), DYNAMIC_KEY_TTL)
     end
 end
 
-function _M:save2Disk(lastDay, hour)
-    local keysData = {}
+-- 归档当前小时计数。deleteKeys=true 用于正常小时滚动；Worker 退出时必须 false，
+-- 否则 graceful reload 会删除仍在服务的新 Worker 正在累加的共享计数。
+-- 返回 true 表示无待归档数据或已成功写盘；写盘失败返回 false，调用方不得推进时段。
+function _M:save2Disk(lastDay, hour, deleteKeys)
+    if lastDay == nil or hour == nil then return true end
+    local keysData, writtenKeys = {}, {}
     self.cache:getAllPrefixKeys(self.HOURLY_PREFIX, function(key)
         local val = tonumber(self.cache:cacheGet(key) or 0)
-        self.cache:cacheDel(key)
-        -- 将 hourly_ 转换为 count_ 保存至磁盘 JSON，保持与已有历史 JSON 格式完全一致
         local diskKey = key:gsub("^" .. self.HOURLY_PREFIX, self.KEY_PREFIX)
         keysData[diskKey] = val
+        writtenKeys[#writtenKeys + 1] = key
     end)
+    if #writtenKeys == 0 then
+        return true
+    end
 
-    -- 每个小时的数据保存为JSON格式,存储为 count/20210101/01.json 的形式
+    -- 每个小时的数据保存为 JSON 格式，存储为 count/YYYY-MM-DD/HH.json
     local path = "count/" .. tostring(lastDay)
     local fileName = string.format("%02d.json", tonumber(hour) or 0)
     local localFile = require "localFile"
     local json = require "cjson.safe"
     local encoded = json.encode(keysData)
-    if encoded then
-        localFile.writeFile(path, fileName, encoded, "wb")
+    if not encoded then return false end
+    if localFile.writeFile(path, fileName, encoded, "wb") == false then
+        return false
     end
+    if deleteKeys then
+        for _, key in ipairs(writtenKeys) do
+            self.cache:cacheDel(key)
+        end
+    end
+    return true
 end
 
 function _M:onExitNginx()
     if WAF_CONFIG and WAF_CONFIG["statistics"] == "off" then
         return
     end
-    local current_time = os.date("*t", ngx.time())
-    local hour = current_time.hour
-    local lastDayHour = self.cache:cacheGet(self.LAST_DAY_HOUR) or hour
-    local lastDay = self.cache:cacheGet(self.LAST_DAY) or ngx.today()
-
-    self:save2Disk(lastDay, lastDayHour)
+    local lastDayHour = self.cache:cacheGet(self.LAST_DAY_HOUR)
+    local lastDay = self.cache:cacheGet(self.LAST_DAY)
+    if lastDayHour == nil or lastDay == nil then
+        return
+    end
+    -- 与小时滚动共用同一把锁，避免退出归档和滚动归档并发写同一小时文件。
+    -- 退出只快照、不删除共享 hourly 键；graceful reload 后新 Worker 仍可继续累加，
+    -- 下次小时滚动会用完整一分钟/一小时计数覆盖该临时快照，避免丢数或写空 {}。
+    if not self.lock_dict or not self.lock_dict:add(self.LOCK_KEY, true, 10) then
+        return
+    end
+    pcall(function() self:save2Disk(lastDay, lastDayHour, false) end)
+    self.lock_dict:delete(self.LOCK_KEY)
 end
 
 function _M:Incr(key, expireTime)
@@ -319,10 +355,13 @@ function _M:Incr(key, expireTime)
             local curLastHour = self.cache:cacheGet(self.LAST_DAY_HOUR)
             local curLastDay = self.cache:cacheGet(self.LAST_DAY)
             if curLastHour ~= nowDayHour or curLastDay ~= nowDay then
-                self.cache:cacheSet(self.LAST_DAY_HOUR, nowDayHour)
-                self.cache:cacheSet(self.LAST_DAY, nowDay)
+                local archived = true
                 if curLastHour ~= nil and curLastDay ~= nil then
-                    self:save2Disk(curLastDay, curLastHour)
+                    archived = self:save2Disk(curLastDay, curLastHour, true)
+                end
+                if archived then
+                    self.cache:cacheSet(self.LAST_DAY_HOUR, nowDayHour)
+                    self.cache:cacheSet(self.LAST_DAY, nowDay)
                 end
             end
             self.lock_dict:delete(self.LOCK_KEY)

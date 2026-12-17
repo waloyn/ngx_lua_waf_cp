@@ -149,7 +149,8 @@ local function scanPeriodLogs(dates, filter_hour, baseLogsPath)
                         for line in lines do
                             if #log_records >= 10000 then budget = 0;break end
                             local item = cjson.decode(line)
-                            if type(item) == 'table' and type(item.attack_type) == 'string' then
+                            if type(item) == 'table' and type(item.attack_type) == 'string'
+                                and item.audit_only ~= true and item.attack_type ~= 'Request Audited' then
                                 local req_time = item.request_time or ""
                                 local h = tonumber(req_time:match("%s(%d%d):")) or 0
                                 if not filter_hour or h == filter_hour then
@@ -709,6 +710,7 @@ end
 -- 获取统计数据（默认：今日；支持快捷筛选项：hour / day / week / month / process）
 function _M.getStats(period)
     local countCache = require("cache"):new("nova_waf_count")
+    if type(period) ~= 'string' then period = nil end
     local p = (period or "day"):lower()
     if p == "" or p == "today" then
         p = "day"
@@ -909,11 +911,12 @@ function _M.reloadConfig()
         if not ok then return false, '配置重载失败: ' .. tostring(err) end
         local notified, notify_err = notify_config_changed()
         if not notified then restore_waf_state(snapshot);return false, '版本广播失败: ' .. tostring(notify_err) end
-        return true, '配置已验证并广播，各 worker 下一次请求应用新版本（无需 master 重载）'
+        return true, '配置/规则/名单已验证并广播到各 worker；waf.lua、utils/*.lua、init.lua、header.lua、exit.lua 等 Lua 代码变更仍需 nginx -s reload'
     end)
 end
 
 local function updateList(name, ip, remove)
+    if type(ip) == 'string' then ip = ipUtil.trim(ip) end
     if type(ip) ~= 'string' or not (ipUtil.isValidIP(ip) or ipUtil.parseCidrRange(ip)) then return false end
     local store, path = require('file_store'), CURRENT_PATH .. 'conf.d/' .. name
     return store.withLock(path, function()
@@ -1079,6 +1082,13 @@ function _M.saveFile(fileName, content)
     if not allowedFiles[fileName] or type(content) ~= "string" then
         return false
     end
+    if fileName == 'waf.conf' and validate_config_content then
+        local valid, err = validate_config_content(content)
+        if not valid then
+            ngx.log(ngx.WARN, "Rejected invalid waf.conf save: ", tostring(err))
+            return false
+        end
+    end
 
     local store, path = require('file_store'), CURRENT_PATH .. 'conf.d/' .. fileName
     return store.withLock(path, function()
@@ -1090,6 +1100,7 @@ end
 
 -- 获取系统日志（校验日期格式、复用 sanitizeHost 清洗域名，并倒序返回最新 limit 条记录）
 function _M.getLogs(host, date, limit)
+    if type(host) ~= "string" then host = nil end
     if type(date) ~= "string" or not date:match("^%d%d%d%d%-%d%d%-%d%d$") then
         ngx.log(ngx.WARN, "Invalid log query date: ", tostring(date))
         return {}
@@ -1134,7 +1145,10 @@ function _M.getLogs(host, date, limit)
                         if logData.ip then
                             logData.ip_location = ipUtil.getIPLocation(logData.ip)
                         end
-                        if countMod and countMod.classifyAttack and logData.attack_type then
+                        if logData.audit_only == true or logData.attack_type == 'Request Audited' then
+                            logData.category_name = '审计留档'
+                            logData.is_attack = false
+                        elseif countMod and countMod.classifyAttack and logData.attack_type then
                             local cat_name = countMod.classifyAttack(logData.attack_type, logData.request_uri)
                             logData.category_name = cat_name
                         end

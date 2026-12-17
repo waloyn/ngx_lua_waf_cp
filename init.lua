@@ -42,16 +42,13 @@ if not string.find(package.path, CURRENT_PATH .. "utils/?.lua", 1, true) then
     package.path = package.path .. ";" .. CURRENT_PATH .. "utils/?.lua;" .. CURRENT_PATH .. "rules/?.lua"
 end
 
--- 加载配置文件
-function load_config()
-    local filename = CURRENT_PATH .. "conf.d/waf.conf"
+local function parse_config_text(text)
+    if type(text) ~= 'string' then return nil, 'Invalid config content' end
     local config = {}
-    local f = io.open(filename, "r")
-    if not f then
-        error('Failed to open config file: ' .. filename)
-    end
-    for line in f:lines() do
-        line = cleanLine(line)
+    local line_no = 0
+    for raw_line in (text .. "\n"):gmatch("(.-)\n") do
+        line_no = line_no + 1
+        local line = cleanLine(raw_line)
         if line ~= "" then
             local key, value = string.match(line, "^([^=%s]+)%s*=%s*(.-)$")
             if key and value then
@@ -60,30 +57,69 @@ function load_config()
                 value = string.gsub(value, "^'(.-)'$", "%1")
                 config[key] = value
             else
-                f:close()
-                error('Invalid config line: ' .. line)
+                return nil, 'Invalid config line at line ' .. tostring(line_no) .. ': ' .. line
             end
         end
     end
-    f:close()
+    return config
+end
+
+local function validate_config_table(config)
     if config.mode ~= 'off' and config.mode ~= 'monitor' and config.mode ~= 'protection' then
-        error('Invalid WAF mode')
+        return false, 'Invalid WAF mode'
     end
     local limits = {
         cc_limit={1,100000}, cc_seconds={1,3600}, decode_max_count={1,32},
         body_max_size={1,16777216}, scan_max_size={1,16777216}, file_scan_max_size={1,16777216},
         log_max_hosts={1,256}, log_message_limit={1024,65536}, log_body_limit={0,32768},
+        max_dynamic_keys={16,65536},
+        possibly_timeout={1,86400}, possibly_count={1,100},
+        block_time={1,86400}, block_count={1,10000}, block_timeout={1,604800},
+        cc_passed_factor={1,1000},
+        cc_challenge_ttl={0,604800}, cc_challenge_delay={0,120}, cc_challenge_pow={1,6},
+        cc_challenge_max_fail={1,10000}, cc_challenge_fail_time={1,86400},
+        cc_challenge_issue_max={1,100000},
+        behavior_window={1,3600}, behavior_sample={1,100000},
+        behavior_challenge_score={0,1000}, behavior_block_score={0,1000},
     }
     for key, bounds in pairs(limits) do
         if config[key] ~= nil then
             local n = tonumber(config[key])
-            if not n or n ~= math.floor(n) or n < bounds[1] or n > bounds[2] then error('Invalid ' .. key) end
+            if not n or n ~= math.floor(n) or n < bounds[1] or n > bounds[2] then
+                return false, 'Invalid ' .. key
+            end
         end
     end
-    if config.challenge_secret and config.challenge_secret ~= '' and #config.challenge_secret < 32 then
-        error('challenge_secret must contain at least 32 bytes')
+    if config.admin_username ~= nil and not config.admin_username:match('^[%w_%-]+$') then
+        return false, 'Invalid admin_username'
     end
+    if config.challenge_secret and config.challenge_secret ~= '' and #config.challenge_secret < 32 then
+        return false, 'challenge_secret must contain at least 32 bytes'
+    end
+    return true
+end
+
+-- 加载配置文件
+function load_config()
+    local filename = CURRENT_PATH .. "conf.d/waf.conf"
+    local f = io.open(filename, "r")
+    if not f then
+        error('Failed to open config file: ' .. filename)
+    end
+    local content = f:read("*a")
+    f:close()
+    local config, err = parse_config_text(content)
+    if not config then error(err) end
+    local ok, verr = validate_config_table(config)
+    if not ok then error(verr) end
     WAF_CONFIG = config
+end
+
+-- 供管理后台保存 waf.conf 前预检，避免把可解析但语法/范围错误的配置写回磁盘
+function validate_config_content(content)
+    local config, err = parse_config_text(content)
+    if not config then return false, err end
+    return validate_config_table(config)
 end
 
 -- 加载 IP 列表
@@ -113,7 +149,8 @@ function load_ips()
                         ngx.log(ngx.WARN, "Invalid white CIDR line: ", line)
                     end
                 else
-                    table.insert(WHITE_IPS, line)
+                    local key = iputils.isValidIPv6(line) and iputils.normalizeIP(line) or line
+                    table.insert(WHITE_IPS, key)
                 end
             end
         end
@@ -135,7 +172,8 @@ function load_ips()
                         ngx.log(ngx.WARN, "Invalid black CIDR line: ", line)
                     end
                 else
-                    table.insert(BLACK_IPS, line)
+                    local key = iputils.isValidIPv6(line) and iputils.normalizeIP(line) or line
+                    table.insert(BLACK_IPS, key)
                 end
             end
         end

@@ -147,6 +147,9 @@ end
 
 -- 校验通行 Cookie 是否有效（签名 + IP 绑定 + 过期时间）
 function _M.is_passed(ctx)
+    if cfg_num('cc_challenge_ttl', 1800) <= 0 then
+        return false
+    end
     local value = read_cookie()
     if not value then
         return false
@@ -164,7 +167,11 @@ end
 
 -- 通过挑战后签发 Cookie
 local function pass_cookie(ctx)
-    local ttl = math.max(60, math.min(86400 * 7, cfg_num('cc_challenge_ttl', 1800)))
+    local raw_ttl = cfg_num('cc_challenge_ttl', 1800)
+    if raw_ttl <= 0 then
+        return nil
+    end
+    local ttl = math.max(1, math.min(86400 * 7, math.floor(raw_ttl)))
     local exp = ngx.time() + ttl
     local rand = random_hex(8)
     local value = tostring(exp) .. "." .. rand .. "." .. signature(ctx.ip, exp, rand)
@@ -770,7 +777,10 @@ function _M.handle_verify(ctx)
     dict:delete("behc:" .. ip_key)
     ctx.count:addChallengeCount("passed", chal.kind)
 
-    ngx.header["Set-Cookie"] = pass_cookie(ctx)
+    local cookie_value = pass_cookie(ctx)
+    if cookie_value then
+        ngx.header["Set-Cookie"] = cookie_value
+    end
     ngx.header["Cache-Control"] = "no-store"
     ngx.header["X-Robots-Tag"] = "noindex, nofollow"
     local target = safe_back_uri(chal.orig)

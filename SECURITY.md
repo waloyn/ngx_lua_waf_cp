@@ -97,8 +97,10 @@ return _M
 - 名单、配置和规则保存采用锁及完整临时文件替换；失败不报告成功。
 - 名单 I/O 失败保留旧名单，并且不推进版本。
 - 保存配置/规则后调用 `POST /api/reload-config`；该接口验证当前配置、名单和规则，再在共享字典广播版本。其他 worker 下一次请求应用，不执行 `nginx -s reload` shell 命令。
+- 广播重载仅覆盖配置数据、名单数据与 `rules/*.lua` 规则文件（按纯数据重新读取）。`waf.lua`、`utils/*.lua`、`init.lua`、`header.lua`、`exit.lua` 等 Lua 源码受 `lua_code_cache` 与 `package.loaded` 缓存影响，更新后必须执行 `nginx -s reload`（或重启）；`init.lua` 的初始化函数只会在 master 加载时重新执行。
 - 新配置加载失败不改变当前 worker 防护状态；新旧版本切换是按请求进行的，不是所有 worker 同一微秒的全局切换。外部进程直接写文件仍必须使用原子替换并走版本广播流程。
 - 修改 Nginx 本身配置时，仍由运维使用正确的实例路径执行 `nginx -t` 和 master 重载。
+- 管理后台静态 HTML/JS 由磁盘直接提供，修改后刷新浏览器即可生效，不需要 `nginx -s reload`。
 - 签名密钥使用新增共享字典 `nova_waf_keys 64k`，与攻击计数隔离。更新 `conf.d/http.conf` 中的字典声明；旧 MD5 通行 Cookie 升级后失效，新 Cookie 使用 HMAC。自定义 `challenge_secret` 至少 32 字节。
 - 初始化路径默认 `<nginx prefix>/waf/`；其他位置可设置 `WAF_ROOT`。Nginx 保留环境变量需要在**主配置上下文**声明 `env WAF_ROOT;`，同时相应更新示例中的 Lua 文件和 package 路径。
 
@@ -107,7 +109,9 @@ return _M
 - CC 使用固定窗口：首次请求创建窗口，TTL 不随请求刷新。低频持续请求不会无限累积；固定窗口边缘可能接收两个窗口的相邻突发。需要更严格平滑限流时可另行部署令牌桶。
 - 已通过挑战使用独立高水位固定窗口，不代表无限访问。
 - 日志按配置的 server_name 归桶，未知/超出 Host 缓存预算统一归桶；小型缓冲替代每 Host 20,000 槽预分配。默认最多 64 个站点实例加一个溢出桶。
-- 默认不持久化 body/query，排除 Cookie、Authorization 和 token/key/secret 请求头；其他字段截断。这会减少后台“攻击原始载荷”详情，属于有意的数据最小化。
+- 默认仅持久化截断后的请求现场：`log_body_limit=2048`（`0` 可关闭），且 `log_message_limit` 约束整条日志；产生 Unicode 转义或二进制转义时可能提前截断。
+- 日志持久化前对 body/query 中的凭证字段脱敏（表单、multipart、JSON、XML；含 session/csrf/api_key 等），请求头排除 Cookie/Authorization/token/secret/key/session/csrf；不会记录完整原始凭证。
+- `Request Audited` 仅在 monitor 模式生成，标记 `audit_only=true`，不进入攻击计数、攻击分类日志聚合，不作为攻击日志统计。
 - 检测、拒绝和挑战各自记录；一次拒绝只计一次，monitor 检测不凭空变成拦截数。攻击分类从规则族名产生，不依赖 URI 子串。
 - 日志 API/仪表盘的历史日志分析改为有界尾读：每文件最多 256 KiB、每请求最多 4 MiB/64 个文件/10,000 条记录。这是近期日志采样，不代表全历史精确聚合；准确长期统计应使用共享计数归档或外部日志系统。
 
@@ -121,7 +125,7 @@ python3 -m venv /tmp/waf-tests
 /tmp/waf-tests/bin/python tools/test_security.py
 ```
 
-需要系统 PCRE2 动态库；脚本通过 LuaJIT 执行业务模块，使用真实 PCRE2、真实 Python PBKDF2/HMAC适配和隔离请求/共享字典。它会在临时目录测试原子写入，不修改业务配置；原有挑战套件一起执行。
+需要系统 PCRE2 动态库；Windows 可设置 `PCRE2_LIB` 指向 `pcre2-8.dll`。脚本通过 LuaJIT 执行业务模块，使用真实 PCRE2、Python PBKDF2/HMAC 与仅测试用的 CSPRNG 适配，并使用隔离请求/共享字典。它会在临时目录测试原子写入，不修改业务配置；原有挑战套件一起执行。
 
 **上述离线测试不是原生 OpenResty 集成测试。** 另提供真实 Nginx/ngx_lua 临时实例测试：
 
@@ -133,6 +137,6 @@ python3 tools/test_native.py --nginx /usr/sbin/nginx \
 
 该脚本默认针对 Debian 动态模块路径，使用临时业务副本、随机回环端口和两个 worker，退出时停止实例并删除临时目录。测试专用 `/_test/` endpoint 只存在于生成的临时配置，绝不能加入生产配置。
 
-本次验证：Nginx 1.26.3 + ngx_lua 0.10.28，`nginx -t` 和 **22 项原生 HTTP 检查通过**，包括真实 OpenSSL PBKDF2、两个 worker 应用新配置、临时文件 body、multipart/JSON 拦截和真实 ngx.exit 拒绝计数；另有 **35 项安全回归、12 项原有挑战测试通过**，原有规则样本维持攻击 110/110 命中、良性 0/40 误报。
+本次修复后的离线回归：**46 项安全回归、12 项挑战测试通过**；规则基准维持攻击 116/116 命中、良性 0/45 误报（激活覆盖率 98/201）。真实 Nginx/OpenResty 原生集成测试需在 Linux 环境用 `tools/test_native.py` 执行。
 
 上线前仍应在实际 OpenResty 版本和目标 OS 上验证并发资源预算、长时间窗口恢复、上传误报及部署配置。Windows 的 `MoveFileExA` 原子替换分支尚未在目标机验证，配置路径建议 ASCII。

@@ -55,6 +55,12 @@
             { name: '读取主配置 API', url: '/api/read-file?file=waf.conf', method: 'GET', validate: (data) => data.content !== undefined || typeof data === 'string' },
         ];
 
+        function esc(value) {
+            return String(value).replace(/[&<>"']/g, (c) => ({
+                '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+            }[c]));
+        }
+
         async function runChecks() {
             const container = document.getElementById('checks');
             const summary = document.getElementById('summary');
@@ -71,8 +77,8 @@
                     <div class="flex items-center justify-between">
                         <div class="flex items-center gap-2.5">
                             <span class="inline-block w-2 h-2 rounded-full bg-amber-400 animate-pulse"></span>
-                            <span class="text-xs font-semibold text-slate-800">${check.name}</span>
-                            <span class="text-[11px] font-mono text-slate-400">${check.url}</span>
+                            <span class="text-xs font-semibold text-slate-800">${esc(check.name)}</span>
+                            <span class="text-[11px] font-mono text-slate-400">${esc(check.url)}</span>
                         </div>
                         <span class="text-[11px] font-medium px-2 py-0.5 rounded-full bg-amber-50 text-amber-700">探测中...</span>
                     </div>
@@ -93,13 +99,13 @@
                             <div class="flex items-center justify-between">
                                 <div class="flex items-center gap-2.5">
                                     <span class="inline-block w-2 h-2 rounded-full bg-emerald-500"></span>
-                                    <span class="text-xs font-semibold text-slate-800">${check.name}</span>
-                                    <span class="text-[11px] font-mono text-slate-400">${check.url}</span>
+                                    <span class="text-xs font-semibold text-slate-800">${esc(check.name)}</span>
+                                    <span class="text-[11px] font-mono text-slate-400">${esc(check.url)}</span>
                                 </div>
                                 <span class="text-[11px] font-medium px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700">正常响应 (HTTP 200)</span>
                             </div>
                             <div class="mt-2.5 pt-2.5 border-t border-slate-100 font-mono text-[11px] text-slate-500 max-h-24 overflow-y-auto bg-slate-50 p-2 rounded">
-                                ${JSON.stringify(actualData, null, 2).substring(0, 400)}
+                                ${esc(JSON.stringify(actualData, null, 2).substring(0, 400))}
                             </div>
                         `;
                         passed++;
@@ -111,13 +117,13 @@
                         <div class="flex items-center justify-between">
                             <div class="flex items-center gap-2.5">
                                 <span class="inline-block w-2 h-2 rounded-full bg-rose-500"></span>
-                                <span class="text-xs font-semibold text-slate-800">${check.name}</span>
-                                <span class="text-[11px] font-mono text-slate-400">${check.url}</span>
+                                <span class="text-xs font-semibold text-slate-800">${esc(check.name)}</span>
+                                <span class="text-[11px] font-mono text-slate-400">${esc(check.url)}</span>
                             </div>
                             <span class="text-[11px] font-medium px-2 py-0.5 rounded-full bg-rose-50 text-rose-700">异常未通过</span>
                         </div>
                         <div class="mt-2.5 pt-2.5 border-t border-slate-100 font-mono text-[11px] text-rose-600 bg-rose-50/50 p-2 rounded">
-                            ${error.message}
+                            ${esc(error.message)}
                         </div>
                     `;
                     failed++;

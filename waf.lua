@@ -55,7 +55,10 @@ local function asyncLog(host, logStr)
 end
 
 -- 日志脱敏：凭证类字段只保留名称，值打码并保留字节数（区分空值与随机串）；递归覆盖嵌套 JSON
-local SECRET_NAMES = { 'password', 'passwd', 'pwd', 'secret', 'token', 'apikey', 'authorization', 'cookie' }
+local SECRET_NAMES = {
+    'password', 'passwd', 'pwd', 'passcode', 'secret', 'token', 'apikey', 'api_key',
+    'private_key', 'authorization', 'cookie', 'session', 'csrf'
+}
 local SECRET_KEY = {}
 for _, name in ipairs(SECRET_NAMES) do SECRET_KEY[name] = true end
 local function isSecretKey(k)
@@ -67,45 +70,163 @@ local function isSecretKey(k)
     return false
 end
 
-local redactSecrets
-redactSecrets = function(t)
-    local r = {}
-    for k, v in pairs(t) do
-        if isSecretKey(k) then
-            if type(v) == 'table' then
-                r[k] = '***(table)'
-            elseif type(v) == 'string' then
-                r[k] = '***(' .. #v .. 'B)'
-            else
-                r[k] = '***'
+local function redactSecrets(t)
+    local nodes = 0
+    local function walk(v, depth)
+        if type(v) ~= 'table' then return v end
+        if depth > 16 then return '***(nested)' end
+        local r = {}
+        for k, val in pairs(v) do
+            nodes = nodes + 1
+            if nodes > 4096 then
+                r['__truncated__'] = '***(limit)'
+                break
             end
-        elseif type(v) == 'table' then
-            r[k] = redactSecrets(v)
-        else
-            r[k] = v
+            if isSecretKey(k) then
+                if type(val) == 'table' then
+                    r[k] = '***(table)'
+                elseif type(val) == 'string' then
+                    r[k] = '***(' .. #val .. 'B)'
+                else
+                    r[k] = '***'
+                end
+            elseif type(val) == 'table' then
+                r[k] = walk(val, depth + 1)
+            else
+                r[k] = val
+            end
         end
+        return r
     end
-    return r
+    return walk(t, 0)
 end
 
--- Lua 模式匹配无 alternation，逐个敏感名做无回溯的字面扫描（含 -/_ 等分隔符变体由包含判断覆盖）
+-- 精确处理 k=v 表单/查询串：大小写不敏感扫描所有出现的敏感键，不因前面普通文本提前终止。
 local function redactFormSecrets(s)
     if type(s) ~= 'string' or s == '' then return s or '' end
     for _, name in ipairs(SECRET_NAMES) do
         local init = 1
         while true do
-            local from, to = s:find(name, init, true)
-            if not from or to > #s or s:sub(to + 1, to + 1) ~= '=' then break end
-            local vfrom, vto = s:find('[^&%s;,"\']*', to + 2)
-            if vfrom then
-                s = s:sub(1, to + 1) .. '***(' .. (vto - vfrom + 1) .. 'B)' .. s:sub(vto + 1)
-                init = to + 1
+            local lower = s:lower()
+            local from = lower:find(name, init, true)
+            if not from then break end
+            local to = from + #name - 1
+            local eqpos = to + 1
+            while true do
+                local c = s:sub(eqpos, eqpos)
+                if c ~= ' ' and c ~= '\t' then break end
+                eqpos = eqpos + 1
+            end
+            if s:sub(eqpos, eqpos) ~= '=' then
+                init = from + #name
             else
-                break
+                local vfrom, vto = s:find('[^&%s;,"\']*', eqpos + 1)
+                if not vfrom then break end
+                s = s:sub(1, eqpos) .. '***(' .. (vto - vfrom + 1) .. 'B)' .. s:sub(vto + 1)
+                init = eqpos + 1
             end
         end
     end
     return s
+end
+
+-- multipart 表单中按 Content-Disposition 的 name 参数脱敏字段值；容忍审计截断的正文前缀。
+local function redactMultipartSecrets(raw, content_type)
+    if type(raw) ~= 'string' or raw == '' or type(content_type) ~= 'string' then
+        return raw or ''
+    end
+    local media, params = decoder.parameters(content_type)
+    if media ~= 'multipart/form-data' or not params or not params.boundary then
+        return raw
+    end
+    local boundary = params.boundary
+    if #boundary < 1 or #boundary > 70 then return raw end
+    local delim = '--' .. boundary
+    if raw:sub(1, #delim) ~= delim then return raw end
+    local out, pos = {}, 1
+    while pos <= #raw do
+        if raw:sub(pos, pos + #delim - 1) ~= delim then
+            out[#out + 1] = raw:sub(pos)
+            break
+        end
+        local after_delim = pos + #delim
+        if raw:sub(after_delim, after_delim + 1) == '--' then
+            out[#out + 1] = raw:sub(pos)
+            break
+        end
+        local headers_start = after_delim + 2
+        local head_end = raw:find('\r\n\r\n', headers_start, true)
+        if not head_end then
+            out[#out + 1] = raw:sub(pos)
+            break
+        end
+        local head = raw:sub(headers_start, head_end - 1)
+        local content_start = head_end + 4
+        local next_boundary = raw:find('\r\n' .. delim, content_start, true)
+        while next_boundary do
+            local suffix = raw:sub(next_boundary + 2 + #delim, next_boundary + 3 + #delim)
+            if suffix == '--' or suffix == '\r\n' then break end
+            next_boundary = raw:find('\r\n' .. delim, next_boundary + 2, true)
+        end
+        local content_end = next_boundary and (next_boundary - 1) or #raw
+        local content = raw:sub(content_start, content_end)
+        local disposition
+        for line in (head .. '\r\n'):gmatch('(.-)\r\n') do
+            local k, v = line:match('^([%w%-]+):%s*(.-)%s*$')
+            if k and k:lower() == 'content-disposition' then disposition = v end
+        end
+        local _, p = decoder.parameters(disposition)
+        if p and p.name and isSecretKey(p.name) then
+            content = '***(' .. #content .. 'B)'
+        end
+        out[#out + 1] = raw:sub(pos, content_start - 1) .. content
+        if not next_boundary then break end
+        pos = next_boundary + 2
+    end
+    return table.concat(out)
+end
+
+-- XML 简单元素脱敏（如 <password>secret</password>）
+local function redactXmlSecrets(s)
+    if type(s) ~= 'string' or s == '' or not ngx.re or not ngx.re.gsub then return s end
+    local names = table.concat(SECRET_NAMES, '|')
+    local ok, out = pcall(ngx.re.gsub, s,
+        '<(' .. names .. ')([^>]*)>([^<]*)<',
+        function(m)
+            return '<' .. m[1] .. m[2] .. '>***(' .. #(m[3] or '') .. 'B)<'
+        end, 'ijo')
+    return ok and out or s
+end
+
+-- 超大 JSON 只对受限前缀做键值脱敏，避免为审计完整解析/编码 5 MiB 正文
+local function redactJsonLikeSecrets(s)
+    if type(s) ~= 'string' or s == '' or not ngx.re or not ngx.re.gsub then return s end
+    for _, name in ipairs(SECRET_NAMES) do
+        local pat = '"([^"]*' .. name .. '[^"]*)"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"'
+        local ok, out = pcall(ngx.re.gsub, s, pat, function(m)
+            return '"' .. m[1] .. '":"***(' .. #(m[2] or '') .. 'B)"'
+        end, 'ijo')
+        if ok and out then s = out end
+    end
+    return s
+end
+
+-- 转义不可打印字节并严格限制输出字节预算
+local function escapeAudit(text, budget)
+    local out, used = {}, 0
+    for i = 1, #text do
+        local b = text:byte(i)
+        local piece
+        if (b >= 32 and b <= 126) or b == 9 then
+            piece = string.char(b)
+        else
+            piece = string.format('\\x%02X', b)
+        end
+        if used + #piece > budget then break end
+        out[#out + 1] = piece
+        used = used + #piece
+    end
+    return table.concat(out), used < #text
 end
 
 local Waf = {}
@@ -141,7 +262,7 @@ function Waf:new()
 end
 
 function Waf:isWhiteIp()
-    if WHITE_IP_SET[self.ip] == true then
+    if WHITE_IP_SET[self.ip] == true or WHITE_IP_SET[ip.normalizeIP(self.ip) or self.ip] == true then
         return true
     end
     return ip.isIpInCidrs(self.ip, WHITE_CIDRS)
@@ -153,7 +274,7 @@ function Waf:isWhiteHost()
 end
 
 function Waf:isBlackIp()
-    if BLACK_IP_SET[self.ip] == true then
+    if BLACK_IP_SET[self.ip] == true or BLACK_IP_SET[ip.normalizeIP(self.ip) or self.ip] == true then
         return true
     end
     return ip.isIpInCidrs(self.ip, BLACK_CIDRS)
@@ -239,41 +360,86 @@ function Waf:ret403(msg)
     return self:retStatus(ngx.HTTP_FORBIDDEN, msg)
 end
 
+local function isSensitiveHeaderName(name)
+    local n = string.lower(name)
+    if n == 'cookie' or n == 'set-cookie' or n == 'authorization' or n == 'proxy-authorization' then
+        return true
+    end
+    return n:find('token', 1, true) or n:find('secret', 1, true) or n:find('key', 1, true)
+        or n:find('session', 1, true) or n:find('csrf', 1, true)
+end
+
+-- 在保持 JSON 合法的前提下压缩记录，确保审计记录不会因超过 logger 单条上限而被整条丢弃
+local function encodeLogBounded(t, limit)
+    local encoded = cjson.encode(t)
+    if encoded and #encoded <= limit then return encoded end
+    local function shrink(field)
+        local v = t[field]
+        if type(v) ~= 'string' or v == '' then return end
+        local lo, hi = 0, #v
+        while lo < hi do
+            local mid = math.floor((lo + hi + 1) / 2)
+            t[field] = v:sub(1, mid)
+            local e = cjson.encode(t)
+            if e and #e <= limit then lo = mid; encoded = e else hi = mid - 1 end
+        end
+        t[field] = v:sub(1, lo)
+        encoded = cjson.encode(t)
+    end
+    for _, field in ipairs({ 'request_data', 'query_string', 'request_uri', 'user_agent' }) do
+        if encoded and #encoded <= limit then return encoded end
+        shrink(field)
+    end
+    if not encoded or #encoded > limit then
+        t.headers = {}
+        encoded = cjson.encode(t)
+    end
+    return encoded
+end
+
 function Waf:recordRequest(rule, body)
+    -- Request Audited 仅用于 monitor 模式的资源留档，不是攻击日志，也不进入攻击统计。
+    if rule == 'Request Audited' and WAF_CONFIG.mode ~= 'monitor' then
+        return
+    end
     -- 每请求只记录一条现场正文；但 Request Diagnostic 这类解析失败必须单独留存
     if self._logged_body and rule ~= 'Request Diagnostic' then
         return
     end
     self._logged_body = true
+    local request_uri = escapeAudit(tostring(ngx.var.uri or '/'), 2048)
+    local query_string = escapeAudit(redactFormSecrets(tostring(ngx.var.args or '')), 2048)
+    local user_agent = escapeAudit(tostring(ngx.var.http_user_agent or ''), 512)
     local logTable = {
         request_id = self.request_id,
         attack_type = rule,
         ip = self.ip,
         request_time = ngx.localtime(),
         http_method = ngx.var.request_method,
-        request_uri = (ngx.var.uri or '/'):sub(1, 2048),
+        request_uri = request_uri,
         request_protocol = ngx.var.server_protocol,
-        query_string = redactFormSecrets((ngx.var.args or ''):sub(1, 2048)),
+        query_string = query_string,
         request_data = self:auditBody(), -- 保留现场便于人工核查；敏感字段值已脱敏
-        user_agent = (ngx.var.http_user_agent or ''):sub(1, 512),
+        user_agent = user_agent,
+        audit_only = rule == 'Request Audited' or nil,
         headers = {}
     }
     local n = 0
     for k, v in pairs(self.headers) do
         local name = tostring(k):lower()
-        if name ~= 'cookie' and name ~= 'authorization' and name ~= 'proxy-authorization'
-            and not name:find('token', 1, true) and not name:find('secret', 1, true)
-            and not name:find('key', 1, true) then
+        if not isSensitiveHeaderName(name) then
             n = n + 1
             if n > 16 then break end
-            logTable.headers[name:sub(1, 64)] = tostring(type(v) == 'table' and v[1] or v):sub(1, 128)
+            local hv = escapeAudit(tostring(type(v) == 'table' and v[1] or v), 128)
+            logTable.headers[name:sub(1, 64)] = hv
         end
     end
-    local logStr, err = cjson.encode(logTable)
+    local max_len = math.max(1024, math.min(65536, tonumber(WAF_CONFIG.log_message_limit) or 8192))
+    local logStr = encodeLogBounded(logTable, max_len)
     if logStr then
         asyncLog(self.host, logStr)
     else
-        ngx.log(ngx.ERR, "failed to encode json: ", err)
+        ngx.log(ngx.ERR, "failed to encode json: ", tostring(logStr))
     end
 end
 
@@ -306,11 +472,10 @@ local function isSuspicious(self)
     for _, prefix in pairs(SUSPICIOUS_PATH) do
         if lower:find(prefix, 1, true) then return true end
     end
-    -- 脚本化客户端：没有 Accept / Sec-Fetch-* 且 UA 非浏览器
+    -- 脚本化客户端：没有 Accept / Sec-Fetch-* 且 UA 非浏览器（curl/python/go-http 等也应留档）
     if not behavior.header(self, 'accept') and not behavior.header(self, 'sec-fetch-mode') then
         local ua = (ngx.var.http_user_agent or ''):lower()
-        if not ua:find('mozilla', 1, true) and not ua:find('curl', 1, true)
-            and not ua:find('python', 1, true) and not ua:find('go-http', 1, true) then
+        if not ua:find('mozilla', 1, true) then
             return true
         end
     end
@@ -318,7 +483,8 @@ local function isSuspicious(self)
 end
 
 local function auditFallback(self)
-    if not self._logged_body and isSuspicious(self) then
+    -- 需求：Request Audited 仅在 monitor 模式生效，且只写审计日志、不按攻击日志统计。
+    if WAF_CONFIG and WAF_CONFIG.mode == 'monitor' and not self._logged_body and isSuspicious(self) then
         self:recordRequest("Request Audited", "")
     end
 end
@@ -332,7 +498,6 @@ function Waf:inAttack(rule, body, level, desc, possibly)
 
     -- 监控模式下仅记录日志与统计，不拦截请求
     if WAF_CONFIG["mode"] == "monitor" then
-        auditFallback(self)
         return false
     end
 
@@ -503,23 +668,50 @@ function Waf:auditBody()
         self._audit_body = '[body unreadable: ' .. tostring(self._raw_body_error) .. ']'
         return self._audit_body
     end
-    local limit = tonumber(WAF_CONFIG.log_body_limit) or 2048
-    local truncated = #raw > limit and ('...(body truncated: ' .. #raw .. ' > ' .. limit .. ' bytes)') or ''
-    local text = limit > 0 and raw:sub(1, limit) or ''
+    local limit = math.max(0, tonumber(WAF_CONFIG.log_body_limit) or 2048)
+    local full_len = #raw
+    local marker = full_len > limit and ('...(body truncated: ' .. full_len .. ' > ' .. limit .. ' bytes)') or ''
+    if limit <= 0 then
+        self._audit_body = marker
+        return self._audit_body
+    end
+    local text = raw:sub(1, limit)
+    local content_type = ngx.var.content_type or self.headers['content-type'] or ''
+    local media = type(content_type) == 'string' and (content_type:match('^%s*([^;]+)') or ''):lower() or ''
+    local first_byte = raw:sub(1, 1)
 
-    local ok, decoded = pcall(cjson.decode, raw)
-    if ok and decoded ~= nil then
-        local encoded = cjson.encode(redactSecrets(decoded))
-        if encoded then
-            self._audit_body = encoded .. truncated
-            return self._audit_body
+    -- JSON：小正文精确解析脱敏，大正文只处理受限前缀，避免全量编码/内存放大。
+    -- 也兼容调用方未设置 Content-Type 时明显以 { 或 [ 开头的 JSON 正文。
+    if media == 'application/json' or media:match('%+json$')
+        or first_byte == '{' or first_byte == '[' then
+        local encoded
+        if full_len <= math.max(65536, limit * 8) then
+            local ok, decoded = pcall(cjson.decode, raw)
+            if ok and decoded ~= nil then
+                encoded = cjson.encode(redactSecrets(decoded))
+            end
         end
+        if encoded then
+            if #encoded > limit then
+                encoded = encoded:sub(1, limit)
+            end
+            self._audit_body = encoded .. marker
+        else
+            local escaped = escapeAudit(redactJsonLikeSecrets(text), limit)
+            self._audit_body = escaped .. marker
+        end
+        return self._audit_body
     end
 
-    -- 非 JSON：按表单/查询串脱敏，再把不可打印字节转义，保证日志行结构不被破坏
-    self._audit_body = (string.gsub(redactFormSecrets(text), '[^\32-\126\t]', function(c)
-        return string.format('\\x%02X', string.byte(c))
-    end)) .. truncated
+    -- 非 JSON：multipart/表单/XML 脱敏后按字节预算转义，保证日志行结构不被破坏。
+    local redacted = text
+    if media:match('^multipart/') then
+        redacted = redactMultipartSecrets(text, content_type)
+    end
+    redacted = redactFormSecrets(redacted)
+    redacted = redactXmlSecrets(redacted)
+    local escaped = escapeAudit(redacted, limit)
+    self._audit_body = escaped .. marker
     return self._audit_body
 end
 
@@ -590,14 +782,16 @@ function Waf:attack()
         end
         return
     end
-    if body ~= '' then checkData[#checkData+1] = { pos='body', text=body } end
+    local media = content_type:match('^%s*([^;]+)') or ''
+    media = media:lower()
+    local is_json_media = media == 'application/json' or media:match('%+json$')
+    -- JSON 正文随后按字符串值逐个扫描；避免原始 JSON 与解码值重复做全量正则匹配。
+    if body ~= '' and not is_json_media then checkData[#checkData+1] = { pos='body', text=body } end
     for _, file in ipairs(files) do
         -- Full bounded file body: use dedicated upload patterns, not generic binary-sensitive rules.
         checkData[#checkData+1] = { pos='file', text=file }
     end
-    local media = content_type:match('^%s*([^;]+)') or ''
-    media = media:lower()
-    if media == 'application/json' or media:match('%+json$') then
+    if raw_body ~= '' and is_json_media then
         local values, err = decoder.json_values(raw_body)
         if not values then
             if self:inAttack('Invalid JSON body', '', 'high', err, self.possibly_count) then self:ret403('Invalid JSON body') end
@@ -656,6 +850,9 @@ function Waf:attack()
                 end
             end
         end
+    end
+    if WAF_CONFIG.mode == 'monitor' then
+        auditFallback(self)
     end
 end
 

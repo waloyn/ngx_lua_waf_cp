@@ -118,8 +118,8 @@
   - 首次冷启动导航（无 Referer 且无 Cookie）
 - **四级挑战**：`js`（哈希工作量证明）、`redirect`（5 秒等待跳转）、`slider`（滑块对齐缺口）、`captcha`（内置 5x7 点阵 SVG 字符验证码，非文本节点）
 - **auto 模式**：按同一 IP 的触发次数自动逐级升级，默认顺序 `js → redirect → slider → captcha`
-- **通行凭据**：验证通过后签发绑定客户端 IP 的签名 Cookie（`nova_waf_pass`），在 `cc_challenge_ttl` 内跳过 CC 与行为检测；已通过者使用放大 `cc_passed_factor` 倍的独立限流阈值，防止解一次题后无限刷
-- **防滥用**：挑战答案只存共享字典（页面仅下发随机 ID）；同一 IP+UA 复用未过期挑战；单 IP 下发频率上限；失败次数达阈值后临时封禁
+- **通行凭据**：验证通过后签发绑定客户端 IP 的签名 Cookie（`nova_waf_pass`），在 `cc_challenge_ttl` 内跳过 CC 与行为检测；`cc_challenge_ttl = 0` 时不签发 Cookie、不接受已有通行凭据；已通过者使用放大 `cc_passed_factor` 倍的独立限流阈值，防止解一次题后无限刷
+- **防滥用**：挑战校验数据只存共享字典（滑块目标位置仅用于渲染缺口，页面不包含服务端答案文本）；同一 IP+UA 复用未过期挑战；单 IP 下发频率上限；失败次数达阈值后临时封禁
 - **降级语义**：非导航请求（接口、静态资源）仍返回原有 429，不注入 HTML；`cc_challenge = "off"` 时完全回退到旧行为
 - **开放重定向防护**：验证后的跳转目标仅接受本站相对路径
 
@@ -163,7 +163,7 @@ off         # 关闭模式 - WAF完全关闭
 #### 配置参数
 ```
 possibly_timeout = 300    # 疑似攻击统计时间窗口(秒)
-possibly_count = 1        # 触发拦截的置信度阈值
+possibly_count = 2        # 触发拦截的置信度阈值（低置信度规则窗口内累计，2 单次即拦）
 block_count = 3           # 恶意行为次数阈值
 block_time = 600          # 恶意行为检测时间窗口(秒)
 block_timeout = 600       # IP封禁时长(秒)
@@ -328,9 +328,10 @@ session:{id}        # 带类型的用户和CSRF单记录（管理后台）
 ### 4. 日志系统
 
 #### 攻击日志正文留存
-- `log_body_limit = 2048`：攻击日志 `request_data` 保留的最大字节数，`0` 表示不记录正文
-- 正文原样留档便于人工核查；凭证类字段值统一脱敏为 `***(字节数)B`
-- 输出前截断并标注，二进制转义为 `\xNN`，保证日志一行一条
+- `log_body_limit = 2048`：审计/攻击日志 `request_data` 转义后的最大字节数，`0` 表示不记录正文
+- 正文留档便于人工核查；表单、multipart、JSON、XML 中的凭证字段值统一脱敏为 `***(字节数)B`
+- 输出前按预算截断并标注，二进制转义为 `\xNN`；记录总长度受 `log_message_limit` 约束并自动裁剪字段，避免整条审计记录被丢弃
+- `max_dynamic_keys = 2048`：Host/Referer/IP 等动态统计键的单前缀基数上限，超出归并到 `overflow` 键
 
 #### 异步缓冲写入
 - 缓冲区大小: 4KB
@@ -360,11 +361,12 @@ session:{id}        # 带类型的用户和CSRF单记录（管理后台）
     "headers": {}
 }
 ```
-- `request_data` 最长 `log_body_limit` 字节（默认 2048，`0` 表示不记录正文），超出追加 `...(body truncated: N > M bytes)`；二进制字节转义为 `\xNN`
-- 敏感字段（password / pwd / token / secret / authorization / cookie 等，含 `access_token` 这类包含式键名）只保留键名，值落盘为 `***(字节数)B`；JSON 与 `k=v` 表单/查询串均适用
-- 每个请求至多一条现场记录：命中规则时 `attack_type` 为规则名；CC/行为/封禁类判定、或“可疑但未命中规则”时为 `Request Audited`；超限为 `Request size limit`
-- `Request Audited` 只在可疑请求上生成：非 GET/HEAD 的写请求，或探测路径（`/.env`、`/wp-admin` 等）/ 无 `Accept`、`Sec-Fetch-*` 的脚本客户端；正常 GET 页面导航不落档
-- `Request Audited` 只写日志、不计入攻击统计（`attack_other`/`attack_vuln_total` 等仅统计规则命中与 CC/行为判定）
+- `request_data` 转义后最长 `log_body_limit` 字节（默认 2048，`0` 表示不记录正文），超出追加 `...(body truncated: N > M bytes)`；二进制字节转义为 `\xNN`
+- 敏感字段（password / pwd / token / secret / authorization / cookie / session / csrf / api_key 等，含 `access_token` 这类包含式键名）只保留键名，值落盘为 `***(字节数)B`；`k=v` 表单/查询串、multipart、JSON 与 XML 均适用
+- 每个请求至多一条现场记录：命中规则时 `attack_type` 为规则名；CC/行为/封禁类判定使用对应记录名；超限为 `Request size limit`
+- `Request Audited` **仅在 monitor 模式下**对可疑但未命中规则的请求生成，并带 `"audit_only": true`；protection 模式不生成，避免把资源留档当作攻击日志写入
+- `Request Audited` 只写审计日志，不计入攻击统计与历史攻击日志分析（`attack_other`/`attack_vuln_total`、仪表盘攻击日志聚合均排除）
+- 可疑条件：非 GET/HEAD 的写请求，或探测路径（`/.env`、`/wp-admin` 等）/ 无 `Accept`、`Sec-Fetch-*` 的非浏览器 UA（含 curl/python/go-http）；正常 GET 页面导航不落档
 
 ### 5. 统计分析
 
@@ -405,7 +407,7 @@ session:{id}        # 带类型的用户和CSRF单记录（管理后台）
 - `GET /api/stats/request_trend` - 请求趋势
 
 #### 配置管理
-- `POST /api/reload-config` - 重载配置(规则与 waf.conf 变更需调用;名单变更无需调用)
+- `POST /api/reload-config` - 广播重载 `waf.conf`、`rules/*.lua` 数据与名单（规则与 `waf.conf` 变更需调用；名单变更无需调用）。该接口不会加载新的 Lua 源码：修改 `waf.lua`、`utils/*.lua`、`init.lua`、`header.lua`、`exit.lua` 或 Nginx 配置后仍需执行 `nginx -s reload`/重启
 
 #### IP管理(变更后立即生效,无需重载)
 - `GET /api/blacklist` - 获取黑名单
@@ -450,7 +452,7 @@ log_path = "e:/website/openresty/logs/waf"
 
 # 置信度配置
 possibly_timeout = 300    # 疑似攻击统计时间(秒)
-possibly_count = 1        # 触发拦截的置信度阈值
+possibly_count = 2        # 触发拦截的置信度阈值（低置信度规则窗口内累计，2 单次即拦）
 
 # 封禁配置
 block_timeout = 600       # IP封禁时长(秒)
@@ -485,12 +487,12 @@ decode_max_count = 10     # 最大解码次数
 # CC防护
 cc_defence = "on"         # CC攻击防护开关
 cc_limit = 100            # 访问频率限制
-cc_seconds = 60           # 时间窗口(秒)
+cc_seconds = 30           # 时间窗口(秒)
 
 # CC 人机挑战
 cc_challenge = "auto"     # off/js/redirect/slider/captcha/auto
 cc_challenge_order = "js,redirect,slider,captcha"  # auto 升级顺序
-cc_challenge_ttl = 1800   # 通过后免验证时长(秒)
+cc_challenge_ttl = 1800   # 通过后免验证时长(秒)；0 表示不签发通行 Cookie/不启用免验证
 cc_challenge_delay = 5    # 5秒跳转等待时长
 cc_challenge_pow = 3      # JS 工作量证明难度(前导零位数 1~6)
 cc_challenge_max_fail = 5 # 挑战失败封禁阈值
@@ -555,7 +557,7 @@ statistics = "on"         # 统计功能
   [ OK ] cmd.lua: 19 条规则
   [ OK ] deserialize.lua: 18 条规则
   ...
-  合计 198 条规则：错误 0，警告 0
+  合计 201 条规则：错误 0，警告 0
   ```
 
 ### 2. 命中率与覆盖度基准测试 (`test_rule_hit_rate.lua`)
@@ -580,9 +582,9 @@ statistics = "on"         # 统计功能
   perl -x E:/WebSite/openresty/resty tools/test_rule_hit_rate.lua --uncovered
   ```
 - **测试指标与表现**:
-  - **总规则数**: 198 条规则（涵盖 16 个防护分类）
-  - **攻击检出率 (TP)**: 100.0% (110/110)
-  - **良性误报数 (FP)**: 0 (0/40)
+  - **总规则数**: 201 条规则（涵盖 16 个防护分类）
+  - **攻击检出率 (TP)**: 100.0% (116/116)
+  - **良性误报数 (FP)**: 0 (0/45)
 
 ### 3. 测试用例库 (`test_payloads.lua`)
 
@@ -606,6 +608,7 @@ statistics = "on"         # 统计功能
 ```nginx
 # http.conf
 lua_shared_dict nova_waf 50m;
+lua_shared_dict nova_waf_keys 64k;
 lua_shared_dict nova_waf_count 10m;
 lua_shared_dict dict_locks 5m;
 lua_shared_dict sessions 1m;
