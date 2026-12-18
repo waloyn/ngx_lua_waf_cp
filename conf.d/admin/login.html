@@ -5,32 +5,13 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>登录 - WAF 管理控制台</title>
     <script src="static/js/tailwind.min.js"></script>
-    <script>
-        tailwind.config = {
-            theme: {
-                extend: {
-                    colors: {
-                        brand: {
-                            50: '#eef2ff',
-                            100: '#e0e7ff',
-                            500: '#6366f1',
-                            600: '#4f46e5',
-                            700: '#4338ca',
-                            800: '#3730a3',
-                            900: '#312e81'
-                        }
-                    }
-                }
-            }
-        };
-    </script>
-    <link rel="stylesheet" href="static/css/styles.css">
+    <link rel="stylesheet" href="static/css/styles.css?v=20261218_01">
     <script src="static/js/vue.global.prod.js"></script>
 </head>
-<body class="h-full flex items-center justify-center p-4 sm:p-6 antialiased selection:bg-indigo-100 selection:text-indigo-800">
+<body class="h-full login-grid-bg flex items-center justify-center p-4 sm:p-6 antialiased selection:bg-indigo-100 selection:text-indigo-800">
     <div id="app" v-cloak class="w-full max-w-[420px]">
         <!-- 登录主卡片 -->
-        <div class="bg-white rounded-2xl border border-slate-200/90 shadow-sm p-8 sm:p-10 transition-all">
+        <div class="bg-white/95 backdrop-blur-sm rounded-2xl border border-slate-200/90 shadow-md p-8 sm:p-10 transition-all">
             <!-- 头部品牌标志 -->
             <div class="flex flex-col items-center text-center mb-8">
                 <div class="w-12 h-12 p-2.5 bg-indigo-50 border border-indigo-100/80 rounded-xl flex items-center justify-center text-indigo-600 mb-4 shadow-sm">
@@ -43,8 +24,14 @@
                 <p class="text-xs text-slate-500 mt-1.5">输入管理凭据以访问系统安全防护中心</p>
             </div>
 
+            <!-- 会话探测过渡态（避免已登录时表单闪烁） -->
+            <div v-if="isCheckingAuth" class="py-10 flex flex-col items-center justify-center gap-3 text-slate-500">
+                <div class="spinner"></div>
+                <span class="text-xs">正在检查会话状态...</span>
+            </div>
+
             <!-- 登录表单 -->
-            <form @submit.prevent="handleLogin" class="space-y-5">
+            <form v-else @submit.prevent="handleLogin" class="space-y-5">
                 <div>
                     <label for="username" class="block text-xs font-medium text-slate-700 mb-1.5">管理员账号</label>
                     <div class="relative rounded-lg">
@@ -53,12 +40,12 @@
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
                             </svg>
                         </div>
-                        <input 
-                            type="text" 
-                            id="username" 
-                            v-model.trim="username" 
-                            required 
-                            autocomplete="username" 
+                        <input
+                            type="text"
+                            id="username"
+                            v-model.trim="username"
+                            required
+                            autocomplete="username"
                             placeholder="请输入用户名"
                             class="block w-full pl-10 pr-3.5 py-2.5 text-sm bg-slate-50/50 border border-slate-200 rounded-lg text-slate-800 placeholder-slate-400 focus:outline-none focus:bg-white focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 transition"
                         >
@@ -73,20 +60,21 @@
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
                             </svg>
                         </div>
-                        <input 
-                            :type="showPassword ? 'text' : 'password'" 
-                            id="password" 
-                            v-model="password" 
-                            required 
-                            autocomplete="current-password" 
+                        <input
+                            :type="showPassword ? 'text' : 'password'"
+                            id="password"
+                            v-model="password"
+                            required
+                            autocomplete="current-password"
                             placeholder="请输入登录密码"
                             class="block w-full pl-10 pr-10 py-2.5 text-sm bg-slate-50/50 border border-slate-200 rounded-lg text-slate-800 placeholder-slate-400 focus:outline-none focus:bg-white focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 transition"
                         >
-                        <button 
-                            type="button" 
+                        <button
+                            type="button"
                             @click="showPassword = !showPassword"
-                            class="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-400 hover:text-slate-600 focus:outline-none"
-                            tabindex="-1"
+                            :aria-label="showPassword ? '隐藏密码' : '显示密码'"
+                            :aria-pressed="showPassword"
+                            class="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-400 hover:text-slate-600 focus:outline-none focus-visible:text-indigo-600"
                         >
                             <svg v-if="!showPassword" class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/>
@@ -101,17 +89,17 @@
 
                 <div class="flex items-center justify-between pt-1">
                     <label class="flex items-center gap-2 cursor-pointer select-none">
-                        <input 
-                            type="checkbox" 
-                            v-model="remember" 
+                        <input
+                            type="checkbox"
+                            v-model="remember"
                             class="w-4 h-4 rounded text-indigo-600 border-slate-300 focus:ring-indigo-500 focus:ring-offset-0 transition cursor-pointer"
                         >
-                        <span class="text-xs text-slate-600 font-medium">在此设备上记住我</span>
+                        <span class="text-xs text-slate-600 font-medium">在此设备上记住用户名</span>
                     </label>
                 </div>
 
-                <button 
-                    type="submit" 
+                <button
+                    type="submit"
                     :disabled="isLoading"
                     class="w-full inline-flex items-center justify-center py-2.5 px-4 text-sm font-medium rounded-lg text-white bg-indigo-600 hover:bg-indigo-700 active:bg-indigo-800 disabled:opacity-50 disabled:cursor-not-allowed shadow-sm transition focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2"
                 >
@@ -133,20 +121,36 @@
             </div>
         </div>
 
-        <!-- 全局 Toast 通知 -->
-        <div class="toast-container">
-            <div :class="['toast', toast.type, { show: toast.show }]">
-                <span class="inline-block w-2 h-2 rounded-full" :class="{
-                    'bg-emerald-500': toast.type === 'success',
-                    'bg-rose-500': toast.type === 'error',
-                    'bg-amber-500': toast.type === 'warning',
-                    'bg-indigo-500': toast.type === 'info'
-                }"></span>
-                <span>{{ toast.message }}</span>
-            </div>
+        <!-- 队列式全局 Toast 通知 -->
+        <div class="toast-container" aria-live="polite">
+            <transition-group name="toast">
+                <div
+                    v-for="item in toasts"
+                    :key="item.id"
+                    :class="['toast', item.type]"
+                >
+                    <span class="inline-block w-2 h-2 rounded-full flex-shrink-0 mt-1.5" :class="{
+                        'bg-emerald-500': item.type === 'success',
+                        'bg-rose-500': item.type === 'error',
+                        'bg-amber-500': item.type === 'warning',
+                        'bg-indigo-500': item.type === 'info'
+                    }"></span>
+                    <span class="flex-1 break-words">{{ item.message }}</span>
+                    <button
+                        type="button"
+                        @click="dismissToast(item.id)"
+                        aria-label="关闭通知"
+                        class="text-slate-400 hover:text-slate-600 p-0.5 rounded transition flex-shrink-0"
+                    >
+                        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/>
+                        </svg>
+                    </button>
+                </div>
+            </transition-group>
         </div>
     </div>
 
-    <script src="static/js/login.js"></script>
+    <script src="static/js/login.js?v=20261218_01"></script>
 </body>
 </html>

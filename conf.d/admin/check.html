@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>系统健康检查 - WAF 管理控制台</title>
     <script src="static/js/tailwind.min.js"></script>
-    <link rel="stylesheet" href="static/css/styles.css">
+    <link rel="stylesheet" href="static/css/styles.css?v=20261218_01">
 </head>
 <body class="h-full bg-slate-50 text-slate-800 p-4 sm:p-6 lg:p-10">
     <div class="max-w-3xl mx-auto space-y-6">
@@ -20,17 +20,17 @@
                     </span>
                     <h1 class="text-xl font-bold text-slate-900 tracking-tight">WAF 系统自检与健康探测</h1>
                 </div>
-                <p class="text-xs text-slate-500 mt-1.5">实时探测核心后端接口联通性与响应格式规范</p>
+                <p class="text-xs text-slate-500 mt-1.5">实时探测核心后端接口连通性、响应延迟与返回格式规范</p>
             </div>
-            <div class="flex items-center gap-3">
-                <a href="index.html" class="px-4 py-2 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors">
+            <div class="flex items-center gap-2.5">
+                <a href="index.html" class="px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors">
                     返回后台
                 </a>
-                <button onclick="runChecks()" class="px-4 py-2 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 active:bg-indigo-800 rounded-lg shadow-sm transition-colors flex items-center gap-2">
-                    <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <button id="rerunBtn" type="button" onclick="runChecks()" class="px-4 py-2 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 active:bg-indigo-800 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg shadow-sm transition-colors flex items-center gap-2">
+                    <svg id="rerunIcon" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
                     </svg>
-                    <span>重新检测</span>
+                    <span id="rerunLabel">重新检测</span>
                 </button>
             </div>
         </div>
@@ -49,11 +49,13 @@
         const checks = [
             { name: '仪表盘统计 API', url: '/api/stats', method: 'GET' },
             { name: '防护规则列表 API', url: '/api/rules', method: 'GET', validate: (data) => typeof data === 'object' },
-            { name: 'IP黑名单文件 API', url: '/api/read-file?file=blackIp', method: 'GET' },
-            { name: 'IP白名单文件 API', url: '/api/read-file?file=whiteIp', method: 'GET' },
-            { name: 'Host白名单文件 API', url: '/api/read-file?file=whitehost', method: 'GET' },
+            { name: 'IP 黑名单文件 API', url: '/api/read-file?file=blackIp', method: 'GET' },
+            { name: 'IP 白名单文件 API', url: '/api/read-file?file=whiteIp', method: 'GET' },
+            { name: 'Host 白名单文件 API', url: '/api/read-file?file=whitehost', method: 'GET' },
             { name: '读取主配置 API', url: '/api/read-file?file=waf.conf', method: 'GET', validate: (data) => data.content !== undefined || typeof data === 'string' },
         ];
+
+        let isRunning = false;
 
         function esc(value) {
             return String(value).replace(/[&<>"']/g, (c) => ({
@@ -62,89 +64,128 @@
         }
 
         async function runChecks() {
+            if (isRunning) return;
+            isRunning = true;
+
+            const btn = document.getElementById('rerunBtn');
+            const icon = document.getElementById('rerunIcon');
+            const label = document.getElementById('rerunLabel');
             const container = document.getElementById('checks');
             const summary = document.getElementById('summary');
+
+            btn.disabled = true;
+            icon.classList.add('animate-spin');
+            label.textContent = '探测中...';
             summary.classList.add('hidden');
             container.innerHTML = '';
 
             let passed = 0;
             let failed = 0;
+            let hasUnauthorized = false;
+            const totalStart = performance.now();
 
-            for (const check of checks) {
-                const item = document.createElement('div');
-                item.className = 'bg-white rounded-xl border border-slate-200 p-4 transition-all shadow-sm';
-                item.innerHTML = `
-                    <div class="flex items-center justify-between">
-                        <div class="flex items-center gap-2.5">
-                            <span class="inline-block w-2 h-2 rounded-full bg-amber-400 animate-pulse"></span>
-                            <span class="text-xs font-semibold text-slate-800">${esc(check.name)}</span>
-                            <span class="text-[11px] font-mono text-slate-400">${esc(check.url)}</span>
-                        </div>
-                        <span class="text-[11px] font-medium px-2 py-0.5 rounded-full bg-amber-50 text-amber-700">探测中...</span>
-                    </div>
-                `;
-                container.appendChild(item);
-
-                try {
-                    const response = await fetch(check.url, { method: check.method });
-                    const data = await response.json();
-
-                    if (response.ok) {
-                        const actualData = data.data !== undefined ? data.data : data;
-                        if (check.validate && !check.validate(actualData)) {
-                            throw new Error('数据结构校验不满足预期');
-                        }
-
-                        item.innerHTML = `
-                            <div class="flex items-center justify-between">
-                                <div class="flex items-center gap-2.5">
-                                    <span class="inline-block w-2 h-2 rounded-full bg-emerald-500"></span>
-                                    <span class="text-xs font-semibold text-slate-800">${esc(check.name)}</span>
-                                    <span class="text-[11px] font-mono text-slate-400">${esc(check.url)}</span>
-                                </div>
-                                <span class="text-[11px] font-medium px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700">正常响应 (HTTP 200)</span>
-                            </div>
-                            <div class="mt-2.5 pt-2.5 border-t border-slate-100 font-mono text-[11px] text-slate-500 max-h-24 overflow-y-auto bg-slate-50 p-2 rounded">
-                                ${esc(JSON.stringify(actualData, null, 2).substring(0, 400))}
-                            </div>
-                        `;
-                        passed++;
-                    } else {
-                        throw new Error(`HTTP ${response.status}: ${data.data?.message || data.message || '未知异常'}`);
-                    }
-                } catch (error) {
+            try {
+                for (const check of checks) {
+                    const item = document.createElement('div');
+                    item.className = 'bg-white rounded-xl border border-slate-200 p-4 transition-all shadow-sm';
                     item.innerHTML = `
-                        <div class="flex items-center justify-between">
-                            <div class="flex items-center gap-2.5">
-                                <span class="inline-block w-2 h-2 rounded-full bg-rose-500"></span>
+                        <div class="flex items-center justify-between gap-2 flex-wrap">
+                            <div class="flex items-center gap-2.5 min-w-0">
+                                <span class="inline-block w-2 h-2 rounded-full bg-amber-400 animate-pulse flex-shrink-0"></span>
                                 <span class="text-xs font-semibold text-slate-800">${esc(check.name)}</span>
-                                <span class="text-[11px] font-mono text-slate-400">${esc(check.url)}</span>
+                                <span class="text-xs font-mono text-slate-400 truncate">${esc(check.url)}</span>
                             </div>
-                            <span class="text-[11px] font-medium px-2 py-0.5 rounded-full bg-rose-50 text-rose-700">异常未通过</span>
-                        </div>
-                        <div class="mt-2.5 pt-2.5 border-t border-slate-100 font-mono text-[11px] text-rose-600 bg-rose-50/50 p-2 rounded">
-                            ${esc(error.message)}
+                            <span class="text-xs font-medium px-2 py-0.5 rounded-full bg-amber-50 text-amber-700">探测中...</span>
                         </div>
                     `;
-                    failed++;
+                    container.appendChild(item);
+
+                    const startedAt = performance.now();
+                    try {
+                        const response = await fetch(check.url, { method: check.method });
+                        const elapsed = Math.round(performance.now() - startedAt);
+                        let data = {};
+                        try {
+                            data = await response.json();
+                        } catch (_) {
+                            data = {};
+                        }
+
+                        if (response.ok) {
+                            const actualData = data.data !== undefined ? data.data : data;
+                            if (check.validate && !check.validate(actualData)) {
+                                throw new Error('数据结构校验不满足预期');
+                            }
+
+                            item.innerHTML = `
+                                <div class="flex items-center justify-between gap-2 flex-wrap">
+                                    <div class="flex items-center gap-2.5 min-w-0">
+                                        <span class="inline-block w-2 h-2 rounded-full bg-emerald-500 flex-shrink-0"></span>
+                                        <span class="text-xs font-semibold text-slate-800">${esc(check.name)}</span>
+                                        <span class="text-xs font-mono text-slate-400 truncate">${esc(check.url)}</span>
+                                    </div>
+                                    <div class="flex items-center gap-2">
+                                        <span class="text-xs font-mono text-slate-400 tabular-nums">${elapsed} ms</span>
+                                        <span class="text-xs font-medium px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700">HTTP ${response.status}</span>
+                                    </div>
+                                </div>
+                                <div class="mt-2.5 pt-2.5 border-t border-slate-100 font-mono text-xs text-slate-500 max-h-24 overflow-y-auto bg-slate-50 p-2 rounded">
+                                    ${esc(JSON.stringify(actualData, null, 2).substring(0, 400))}
+                                </div>
+                            `;
+                            passed++;
+                        } else {
+                            if (response.status === 401) hasUnauthorized = true;
+                            throw new Error(`HTTP ${response.status}: ${data.data?.message || data.message || '未知异常'}`);
+                        }
+                    } catch (error) {
+                        const elapsed = Math.round(performance.now() - startedAt);
+                        item.innerHTML = `
+                            <div class="flex items-center justify-between gap-2 flex-wrap">
+                                <div class="flex items-center gap-2.5 min-w-0">
+                                    <span class="inline-block w-2 h-2 rounded-full bg-rose-500 flex-shrink-0"></span>
+                                    <span class="text-xs font-semibold text-slate-800">${esc(check.name)}</span>
+                                    <span class="text-xs font-mono text-slate-400 truncate">${esc(check.url)}</span>
+                                </div>
+                                <div class="flex items-center gap-2">
+                                    <span class="text-xs font-mono text-slate-400 tabular-nums">${elapsed} ms</span>
+                                    <span class="text-xs font-medium px-2 py-0.5 rounded-full bg-rose-50 text-rose-700">异常未通过</span>
+                                </div>
+                            </div>
+                            <div class="mt-2.5 pt-2.5 border-t border-slate-100 font-mono text-xs text-rose-600 bg-rose-50/50 p-2 rounded">
+                                ${esc(error.message)}
+                            </div>
+                        `;
+                        failed++;
+                    }
+
+                    await new Promise(resolve => setTimeout(resolve, 120));
                 }
 
-                await new Promise(resolve => setTimeout(resolve, 200));
+                const totalElapsed = Math.round(performance.now() - totalStart);
+                summary.classList.remove('hidden');
+                const summaryText = document.getElementById('summaryText');
+                summaryText.innerHTML = `
+                    <div class="flex flex-wrap items-center gap-4 text-xs font-medium tabular-nums">
+                        <span class="text-emerald-600">✓ 正常通过: ${passed} 项</span>
+                        <span class="${failed > 0 ? 'text-rose-600 font-bold' : 'text-slate-400'}">✗ 异常失败: ${failed} 项</span>
+                        <span class="text-slate-500">总探测项: ${checks.length} 项</span>
+                        <span class="text-slate-400 font-mono">总耗时: ${totalElapsed} ms</span>
+                    </div>
+                    ${failed === 0
+                        ? '<p class="mt-2.5 text-emerald-700 font-medium">所有核心接口运行正常，管理控制台各项数据联动正常。</p>'
+                        : `<div class="mt-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                            <p class="text-rose-600">${hasUnauthorized ? '检测到 HTTP 401 未登录或会话已失效，请先完成管理员登录。' : '部分接口异常，请核验 OpenResty / WAF 服务配置或登录鉴权状态。'}</p>
+                            ${hasUnauthorized ? '<a href="login.html" class="inline-flex items-center justify-center px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-medium text-xs transition shrink-0">前往登录</a>' : ''}
+                           </div>`
+                    }
+                `;
+            } finally {
+                isRunning = false;
+                btn.disabled = false;
+                icon.classList.remove('animate-spin');
+                label.textContent = '重新检测';
             }
-
-            summary.classList.remove('hidden');
-            const summaryText = document.getElementById('summaryText');
-            summaryText.innerHTML = `
-                <div class="flex items-center gap-4 text-xs font-medium">
-                    <span class="text-emerald-600">✓ 正常通过: ${passed} 项</span>
-                    <span class="${failed > 0 ? 'text-rose-600 font-bold' : 'text-slate-400'}">✗ 异常失败: ${failed} 项</span>
-                    <span class="text-slate-500">总探测项: ${checks.length} 项</span>
-                </div>
-                ${failed === 0 
-                    ? '<p class="mt-2 text-emerald-700 font-medium">✨ 所有核心接口运行正常，管理控制台各项数据联动正常！</p>'
-                    : '<p class="mt-2 text-rose-600">⚠️ 部分接口异常，请核验 OpenResty / WAF 服务配置或登录鉴权状态。</p>'
-                }
-            `;
         }
 
         // 页面打开时自动探测一次

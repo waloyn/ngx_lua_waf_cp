@@ -8,23 +8,36 @@ createApp({
             showPassword: false,
             remember: false,
             isLoading: false,
-            toast: {
-                show: false,
-                message: '',
-                type: 'info'
-            }
-        }
+            isCheckingAuth: true,
+            toasts: [],
+            toastSeq: 0,
+            toastTimers: {}
+        };
     },
     methods: {
-        showToast(message, type = 'info') {
-            this.toast.message = message;
-            this.toast.type = type;
-            this.toast.show = true;
-            setTimeout(() => {
-                this.toast.show = false;
-            }, 3000);
+        showToast(message, type = 'info', duration = 3500) {
+            const id = ++this.toastSeq;
+            this.toasts.push({ id, message: String(message || ''), type });
+            if (this.toasts.length > 4) {
+                const oldest = this.toasts[0];
+                if (oldest) this.dismissToast(oldest.id);
+            }
+            this.toastTimers[id] = setTimeout(() => {
+                this.dismissToast(id);
+            }, duration);
+        },
+        dismissToast(id) {
+            if (this.toastTimers[id]) {
+                clearTimeout(this.toastTimers[id]);
+                delete this.toastTimers[id];
+            }
+            const idx = this.toasts.findIndex(t => t.id === id);
+            if (idx !== -1) {
+                this.toasts.splice(idx, 1);
+            }
         },
         async handleLogin() {
+            if (this.isLoading) return;
             this.isLoading = true;
             try {
                 const response = await fetch('/api/login', {
@@ -32,20 +45,26 @@ createApp({
                     headers: {
                         'Content-Type': 'application/json'
                     },
-                    body: JSON.stringify({ 
-                        username: this.username, 
-                        password: this.password 
+                    body: JSON.stringify({
+                        username: this.username,
+                        password: this.password
                     })
                 });
-                
-                const data = await response.json();
-                
+
+                let data = {};
+                try {
+                    data = await response.json();
+                } catch (_) {
+                    data = {};
+                }
+
                 if (response.ok) {
-                    // 保存 CSRF Token
                     const csrfToken = data.data?.csrf_token;
                     if (csrfToken) {
                         sessionStorage.setItem('csrf_token', csrfToken);
                     }
+                    sessionStorage.setItem('admin_username', this.username);
+
                     // 仅记住用户名，禁止将明文密码存入 localStorage
                     localStorage.removeItem('password');
                     if (this.remember) {
@@ -55,15 +74,15 @@ createApp({
                         localStorage.removeItem('remember');
                         localStorage.removeItem('username');
                     }
-                    this.showToast('登录成功', 'success');
+                    this.showToast('登录成功，正在进入控制台...', 'success', 1500);
                     setTimeout(() => {
                         window.location.href = 'index.html';
-                    }, 500);
+                    }, 400);
                 } else {
-                    this.showToast(data.data?.message || '登录失败', 'error');
+                    this.showToast(data.data?.message || data.message || '用户名或密码错误', 'error');
                 }
             } catch (error) {
-                this.showToast('网络错误，请稍后重试', 'error');
+                this.showToast('网络错误，请检查服务是否正常运行', 'error');
                 console.error('Login error:', error);
             } finally {
                 this.isLoading = false;
@@ -74,9 +93,12 @@ createApp({
                 const response = await fetch('/api/stats');
                 if (response.ok) {
                     window.location.href = 'index.html';
+                    return;
                 }
             } catch (error) {
-                // 未登录，保持在登录页
+                // 未登录或接口未响应，保持在登录页
+            } finally {
+                this.isCheckingAuth = false;
             }
         },
         checkRemember() {
@@ -92,5 +114,8 @@ createApp({
     mounted() {
         this.checkRemember();
         this.checkAuth();
+    },
+    beforeUnmount() {
+        Object.values(this.toastTimers).forEach(t => clearTimeout(t));
     }
 }).mount('#app');

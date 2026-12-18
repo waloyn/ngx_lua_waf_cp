@@ -1,25 +1,123 @@
 const { createApp, markRaw } = Vue;
 
+const VALID_PAGES = ['dashboard', 'rules', 'blackwhitelist', 'logs', 'settings'];
+const PENDING_RELOAD_KEY = 'waf_pending_reload';
+
+function getTodayString(offsetDays = 0) {
+    const d = new Date();
+    d.setDate(d.getDate() + offsetDays);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+}
+
+function isValidIpv4OrCidr(entry) {
+    const parts = entry.split('/');
+    if (parts.length > 2) return false;
+    const ip = parts[0];
+    const octets = ip.split('.');
+    if (octets.length !== 4) return false;
+    for (const o of octets) {
+        if (!/^\d+$/.test(o)) return false;
+        const n = Number(o);
+        if (n < 0 || n > 255) return false;
+    }
+    if (parts.length === 2) {
+        if (!/^\d+$/.test(parts[1])) return false;
+        const prefix = Number(parts[1]);
+        if (prefix < 0 || prefix > 32) return false;
+    }
+    return true;
+}
+
+function isValidIpOrCidr(entry) {
+    if (isValidIpv4OrCidr(entry)) return true;
+    // Basic IPv6 / CIDR check
+    const parts = entry.split('/');
+    if (parts.length > 2) return false;
+    const addr = parts[0];
+    if (!addr.includes(':') || !/^[0-9a-fA-F:]+$/.test(addr)) return false;
+    if (parts.length === 2) {
+        if (!/^\d+$/.test(parts[1])) return false;
+        const prefix = Number(parts[1]);
+        if (prefix < 0 || prefix > 128) return false;
+    }
+    return true;
+}
+
+function isValidHost(entry) {
+    // Allow hostname, wildcard prefix (*.example.com), IPv4, optional port
+    return /^(\*\.)?[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)*(:\d{1,5})?$/.test(entry);
+}
+
+function aggregateTopEntries(entries, maxSlices = 8) {
+    if (entries.length <= maxSlices) return entries;
+    const sorted = [...entries].sort((a, b) => (Number(b[1]) || 0) - (Number(a[1]) || 0));
+    const head = sorted.slice(0, maxSlices - 1);
+    const tailSum = sorted.slice(maxSlices - 1).reduce((acc, item) => acc + (Number(item[1]) || 0), 0);
+    if (tailSum > 0) {
+        head.push(['其他', tailSum]);
+    }
+    return head;
+}
 
 createApp({
     data() {
+        const initialHash = (window.location.hash || '').replace(/^#/, '');
+        const initialPage = VALID_PAGES.includes(initialHash) ? initialHash : 'dashboard';
+        const storedUser = sessionStorage.getItem('admin_username') || localStorage.getItem('username') || '管理员';
+
         return {
-            currentPage: 'dashboard',
+            currentPage: initialPage,
             isSidebarOpen: false,
-            isLoading: false,
-            toast: {
-                show: false,
-                message: '',
-                type: 'info'
-            },
+            pendingRequests: 0,
+            apiHealthy: true,
+            adminUsername: storedUser,
+            hasPendingReload: sessionStorage.getItem(PENDING_RELOAD_KEY) === 'true',
+
+            // Queue-based toast notifications
+            toasts: [],
+            toastSeq: 0,
+            toastTimers: {},
+
+            // Detail modal
             modal: {
                 show: false,
                 title: '',
                 content: '',
-                type: 'rule'
+                type: 'rule',
+                rawObject: null
             },
-            
-            // Dashboard data
+            modalCopied: false,
+            modalCopyTimer: null,
+
+            // Custom confirm dialog
+            confirmDialog: {
+                show: false,
+                title: '',
+                message: '',
+                confirmText: '确定',
+                cancelText: '取消',
+                danger: false
+            },
+            confirmResolver: null,
+
+            // Per-action loading states
+            reloadingConfig: false,
+            savingFiles: {
+                blackIp: false,
+                whiteIp: false,
+                whitehost: false,
+                'waf.conf': false
+            },
+            blockingIps: {},
+            togglingRules: {},
+
+            // Dashboard data & view controls
+            dashboardTab: 'threat',
+            autoRefreshEnabled: true,
+            refreshTimer: null,
             statsPeriod: 'day',
             periodOptions: [
                 { key: 'day', label: '日 (今日)' },
@@ -60,14 +158,28 @@ createApp({
             isIpsExpanded: false,
             selectedAttackFilter: '',
             isAttacksExpanded: false,
-            showTrafficProfile: true,
             chartInstances: {},
 
             // Rules data
             rules: [],
+            ruleFilter: {
+                keyword: '',
+                level: 'all',
+                status: 'all'
+            },
 
-            // Black/White lists data
+            // Black/White lists data & snapshots
             listContents: {
+                blackIp: '',
+                whiteIp: '',
+                whitehost: ''
+            },
+            savedListContents: {
+                blackIp: '',
+                whiteIp: '',
+                whitehost: ''
+            },
+            listErrors: {
                 blackIp: '',
                 whiteIp: '',
                 whitehost: ''
@@ -77,11 +189,18 @@ createApp({
             logs: [],
             logQuery: {
                 host: '',
-                date: new Date().toISOString().split('T')[0]
+                date: getTodayString(0),
+                limit: 100
+            },
+            logLocalFilter: {
+                keyword: '',
+                disposition: 'all'
             },
 
             // Settings data
             configContent: '',
+            savedConfigContent: '',
+            configLoadError: '',
 
             // Palette tokens
             chartColors: [
@@ -101,6 +220,23 @@ createApp({
         };
     },
     computed: {
+        isLoading() {
+            return this.pendingRequests > 0;
+        },
+        adminInitial() {
+            const name = (this.adminUsername || 'A').trim();
+            return name.charAt(0).toUpperCase() || 'A';
+        },
+        pageTitle() {
+            const titles = {
+                dashboard: '仪表盘',
+                rules: '规则管理',
+                blackwhitelist: '黑白名单',
+                logs: '攻击日志',
+                settings: '系统设置'
+            };
+            return titles[this.currentPage] || '仪表盘';
+        },
         statsPeriodLabel() {
             switch (this.statsPeriod) {
                 case 'day': return '今日';
@@ -110,6 +246,12 @@ createApp({
                 case 'process': return '启动至今';
                 default: return '今日';
             }
+        },
+        hasAttackTypeData() {
+            return Array.isArray(this.dashboardStats.attackTypesList) && this.dashboardStats.attackTypesList.length > 0;
+        },
+        hasAttackGeoData() {
+            return Array.isArray(this.dashboardStats.attackGeo) && this.dashboardStats.attackGeo.length > 0;
         },
         displayedMaliciousIps() {
             const mal = this.dashboardStats.maliciousIps;
@@ -124,33 +266,87 @@ createApp({
             const list = (mal && Array.isArray(mal[this.selectedIpTab])) ? mal[this.selectedIpTab] : [];
             return list.length;
         },
+        filteredRecentAttacks() {
+            const list = Array.isArray(this.dashboardStats.recentAttacks) ? this.dashboardStats.recentAttacks : [];
+            if (!this.selectedAttackFilter) return list;
+            return list.filter(item => {
+                if (!item) return false;
+                const t = String(item.attack_type || item.type || item.raw_type || item.rule || item.category || '').trim();
+                if (!t) return false;
+                return t.includes(this.selectedAttackFilter) || this.selectedAttackFilter.includes(t);
+            });
+        },
         displayedRecentAttacks() {
-            let list = Array.isArray(this.dashboardStats.recentAttacks) ? this.dashboardStats.recentAttacks : [];
-            if (this.selectedAttackFilter) {
-                list = list.filter(item => {
-                    if (!item) return false;
-                    const t = String(item.attack_type || item.type || item.raw_type || item.rule || item.category || '');
-                    return t.includes(this.selectedAttackFilter) || this.selectedAttackFilter.includes(t);
-                });
-            }
             if (!this.isAttacksExpanded) {
-                return list.slice(0, 10);
+                return this.filteredRecentAttacks.slice(0, 10);
             }
-            return list.slice(0, 50);
+            return this.filteredRecentAttacks.slice(0, 50);
         },
         totalRecentAttacksCount() {
-            let list = Array.isArray(this.dashboardStats.recentAttacks) ? this.dashboardStats.recentAttacks : [];
-            if (this.selectedAttackFilter) {
-                list = list.filter(item => {
-                    if (!item) return false;
-                    const t = String(item.attack_type || item.type || item.raw_type || item.rule || item.category || '');
-                    return t.includes(this.selectedAttackFilter) || this.selectedAttackFilter.includes(t);
-                });
-            }
-            return list.length;
+            return this.filteredRecentAttacks.length;
+        },
+        enabledRulesCount() {
+            return this.rules.filter(r => r.enabled).length;
+        },
+        filteredRules() {
+            const kw = (this.ruleFilter.keyword || '').toLowerCase();
+            return this.rules.filter(rule => {
+                if (this.ruleFilter.level !== 'all') {
+                    const lvl = (rule.level === 'high' || rule.level === 'medium') ? rule.level : 'low';
+                    if (lvl !== this.ruleFilter.level) return false;
+                }
+                if (this.ruleFilter.status === 'enabled' && !rule.enabled) return false;
+                if (this.ruleFilter.status === 'disabled' && rule.enabled) return false;
+                if (kw) {
+                    const haystack = `${rule.name} ${rule.file} ${rule.desc} ${rule.position}`.toLowerCase();
+                    if (!haystack.includes(kw)) return false;
+                }
+                return true;
+            });
+        },
+        hasAnyListDirty() {
+            return this.isListDirty('blackIp') || this.isListDirty('whiteIp') || this.isListDirty('whitehost');
+        },
+        isConfigDirty() {
+            return !this.configLoadError && this.configContent !== this.savedConfigContent;
+        },
+        configLineCount() {
+            if (!this.configContent) return 0;
+            return this.configContent.split(/\r?\n/).length;
+        },
+        filteredLogs() {
+            const kw = (this.logLocalFilter.keyword || '').toLowerCase();
+            const disp = this.logLocalFilter.disposition;
+            return this.logs.filter(log => {
+                const audit = this.isAuditLog(log);
+                if (disp === 'blocked' && audit) return false;
+                if (disp === 'audit' && !audit) return false;
+                if (kw) {
+                    const haystack = `${log.ip || ''} ${log.ip_location || ''} ${log.attack_type || ''} ${log.category_name || ''} ${log.request_uri || ''} ${log.http_method || ''}`.toLowerCase();
+                    if (!haystack.includes(kw)) return false;
+                }
+                return true;
+            });
+        },
+        modalSummary() {
+            const obj = this.modal.rawObject;
+            if (!obj || typeof obj !== 'object') return null;
+            const raw = (obj.raw && typeof obj.raw === 'object') ? obj.raw : obj;
+            const headers = (raw.headers && typeof raw.headers === 'object') ? raw.headers : {};
+            return {
+                time: obj.time || this.formatDate(raw.request_time) || '-',
+                ip: obj.ip || raw.ip || '-',
+                location: obj.location || raw.ip_location || '未知',
+                attackType: obj.attack_type || obj.type || raw.category_name || raw.attack_type || '安全事件',
+                host: obj.host || headers.host || raw.host || '-',
+                method: obj.method || raw.http_method || 'GET',
+                uri: obj.request_uri || obj.url || obj.uri || raw.request_uri || '-',
+                payload: obj.payload || obj.request_data || raw.request_data || ''
+            };
         }
     },
     methods: {
+        // --- Layout & Keyboard ---
         toggleSidebar() {
             this.isSidebarOpen = !this.isSidebarOpen;
         },
@@ -158,6 +354,16 @@ createApp({
             this.isSidebarOpen = false;
         },
         handleKeydown(e) {
+            if (this.confirmDialog.show) {
+                if (e.key === 'Escape' || e.key === 'Esc') {
+                    e.preventDefault();
+                    this.resolveConfirm(false);
+                } else if (e.key === 'Enter') {
+                    e.preventDefault();
+                    this.resolveConfirm(true);
+                }
+                return;
+            }
             if (e.key === 'Escape' || e.key === 'Esc') {
                 if (this.modal.show) {
                     this.modal.show = false;
@@ -166,17 +372,107 @@ createApp({
                 }
             }
         },
-        showToast(message, type = 'info') {
-            this.toast.message = message;
-            this.toast.type = type;
-            this.toast.show = true;
-            setTimeout(() => {
-                this.toast.show = false;
-            }, 3000);
+        handleBeforeUnload(e) {
+            if (this.hasAnyListDirty || this.isConfigDirty) {
+                e.preventDefault();
+                e.returnValue = '';
+            }
         },
+        handleHashChange() {
+            const hashPage = (window.location.hash || '').replace(/^#/, '');
+            if (VALID_PAGES.includes(hashPage) && hashPage !== this.currentPage) {
+                this.switchPage(hashPage, true);
+            }
+        },
+
+        // --- Confirm Dialog ---
+        openConfirm({ title, message, confirmText = '确定', cancelText = '取消', danger = false }) {
+            return new Promise((resolve) => {
+                this.confirmDialog = {
+                    show: true,
+                    title,
+                    message,
+                    confirmText,
+                    cancelText,
+                    danger
+                };
+                this.confirmResolver = resolve;
+            });
+        },
+        resolveConfirm(accepted) {
+            this.confirmDialog.show = false;
+            if (this.confirmResolver) {
+                const fn = this.confirmResolver;
+                this.confirmResolver = null;
+                fn(Boolean(accepted));
+            }
+        },
+
+        // --- Pending Reload State ---
+        setPendingReload(flag) {
+            this.hasPendingReload = Boolean(flag);
+            if (this.hasPendingReload) {
+                sessionStorage.setItem(PENDING_RELOAD_KEY, 'true');
+            } else {
+                sessionStorage.removeItem(PENDING_RELOAD_KEY);
+            }
+        },
+
+        // --- Toast Notification Queue ---
+        showToast(message, type = 'info', duration = 3500) {
+            const id = ++this.toastSeq;
+            this.toasts.push({ id, message: String(message || ''), type });
+            if (this.toasts.length > 5) {
+                const oldest = this.toasts[0];
+                if (oldest) this.dismissToast(oldest.id);
+            }
+            this.toastTimers[id] = setTimeout(() => {
+                this.dismissToast(id);
+            }, duration);
+        },
+        dismissToast(id) {
+            if (this.toastTimers[id]) {
+                clearTimeout(this.toastTimers[id]);
+                delete this.toastTimers[id];
+            }
+            const idx = this.toasts.findIndex(t => t.id === id);
+            if (idx !== -1) {
+                this.toasts.splice(idx, 1);
+            }
+        },
+
+        // --- Copy Modal Content ---
+        async copyModalContent() {
+            const text = this.modal.content || '';
+            if (!text) return;
+            try {
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                    await navigator.clipboard.writeText(text);
+                } else {
+                    const ta = document.createElement('textarea');
+                    ta.value = text;
+                    ta.style.position = 'fixed';
+                    ta.style.opacity = '0';
+                    document.body.appendChild(ta);
+                    ta.select();
+                    document.execCommand('copy');
+                    document.body.removeChild(ta);
+                }
+                this.modalCopied = true;
+                clearTimeout(this.modalCopyTimer);
+                this.modalCopyTimer = setTimeout(() => {
+                    this.modalCopied = false;
+                }, 2000);
+                this.showToast('已复制到剪贴板', 'success', 2000);
+            } catch (err) {
+                this.showToast('复制失败，请手动选中复制', 'error');
+            }
+        },
+
+        // --- Unified API Client ---
         async apiRequest(url, options = {}, silent = false) {
             try {
-                if (!silent) this.isLoading = true;
+                if (!silent) this.pendingRequests++;
                 const headers = {
                     'Content-Type': 'application/json',
                     ...options.headers
@@ -192,28 +488,39 @@ createApp({
                     ...options,
                     headers: headers
                 });
-                
-                const data = await response.json();
-                
+
+                let data = {};
+                try {
+                    data = await response.json();
+                } catch (_) {
+                    data = {};
+                }
+
                 if (!response.ok) {
                     if (response.status === 401) {
                         sessionStorage.removeItem('csrf_token');
                         window.location.href = 'login.html';
                         return null;
                     }
-                    const errorMsg = data.data?.message || data.message || '请求失败';
+                    const errorMsg = data.data?.message || data.message || `请求失败 (HTTP ${response.status})`;
                     throw new Error(errorMsg);
                 }
-                
+
+                this.apiHealthy = true;
                 return data.data !== undefined ? data.data : data;
             } catch (error) {
                 console.error('API Request Error:', url, error);
-                if (!silent) this.showToast(error.message, 'error');
+                if (error instanceof TypeError) {
+                    this.apiHealthy = false;
+                }
+                if (!silent) this.showToast(error.message || '网络请求异常', 'error');
                 throw error;
             } finally {
-                if (!silent) this.isLoading = false;
+                if (!silent) this.pendingRequests = Math.max(0, this.pendingRequests - 1);
             }
         },
+
+        // --- Formatters ---
         formatNumber(num) {
             if (num == null) return '0';
             const n = Number(num);
@@ -225,27 +532,105 @@ createApp({
             const date = new Date(dateStr);
             return isNaN(date.getTime()) ? dateStr : date.toLocaleString('zh-CN');
         },
-        switchPage(page) {
+        isAuditLog(log) {
+            return Boolean(log && (log.audit_only === true || log.is_attack === false || log.attack_type === 'Request Audited'));
+        },
+        getAttackDisposition(attack) {
+            if (!attack) return { label: '403 阻断', cls: 'bg-rose-100 text-rose-800' };
+            const raw = (attack.raw && typeof attack.raw === 'object') ? attack.raw : attack;
+            if (raw.audit_only === true || attack.audit_only === true || attack.attack_type === 'Request Audited') {
+                return { label: '审计留档', cls: 'bg-sky-100 text-sky-800' };
+            }
+            const t = String(attack.attack_type || attack.type || attack.category || '');
+            if (t.includes('人机') || raw.action === 'challenge') {
+                return { label: '人机挑战', cls: 'bg-amber-100 text-amber-800' };
+            }
+            return { label: '403 阻断', cls: 'bg-rose-100 text-rose-800' };
+        },
+
+        // --- Navigation ---
+        async switchPage(page, fromHash = false) {
+            if (!VALID_PAGES.includes(page)) page = 'dashboard';
+            if (page === this.currentPage) {
+                this.closeSidebar();
+                return;
+            }
+
+            const leavingDirtyLists = this.currentPage === 'blackwhitelist' && this.hasAnyListDirty;
+            const leavingDirtySettings = this.currentPage === 'settings' && this.isConfigDirty;
+            if (leavingDirtyLists || leavingDirtySettings) {
+                const confirmed = await this.openConfirm({
+                    title: '放弃未保存的更改？',
+                    message: leavingDirtyLists
+                        ? '当前黑白名单存在未保存的编辑内容，切换页面将丢失这些修改。'
+                        : '当前 waf.conf 配置文件存在未保存的编辑内容，切换页面将丢失这些修改。',
+                    confirmText: '放弃并切换',
+                    cancelText: '留在当前页',
+                    danger: true
+                });
+                if (!confirmed) {
+                    if (fromHash && window.location.hash !== `#${this.currentPage}`) {
+                        history.replaceState(null, '', `#${this.currentPage}`);
+                    }
+                    return;
+                }
+            }
+
             this.currentPage = page;
             this.closeSidebar();
-            this.loadPageData(page);
-            
+            if (!fromHash && window.location.hash !== `#${page}`) {
+                window.location.hash = `#${page}`;
+            }
+
+            await this.loadPageData(page);
+
             if (page === 'dashboard') {
                 this.$nextTick(() => {
                     this.resizeCharts();
                 });
             }
         },
-        resizeCharts() {
-            Object.values(this.chartInstances).forEach(chart => {
-                if (chart) {
-                    chart.resize();
-                    chart.update('none');
+        switchDashboardTab(tab) {
+            this.dashboardTab = tab;
+            this.$nextTick(() => {
+                if (tab === 'traffic') {
+                    this.renderTrafficCharts();
+                } else {
+                    this.renderThreatCharts();
                 }
+                this.resizeCharts();
+            });
+        },
+        toggleAutoRefresh() {
+            this.autoRefreshEnabled = !this.autoRefreshEnabled;
+            this.showToast(
+                this.autoRefreshEnabled ? '已恢复 30 秒自动刷新' : '已暂停仪表盘自动刷新',
+                'info',
+                2200
+            );
+        },
+        hasTrafficData(key) {
+            const obj = this.trafficProfileData[key];
+            return Boolean(obj && typeof obj === 'object' && Object.keys(obj).length > 0);
+        },
+        getDoughnutLegendPosition() {
+            return window.innerWidth < 640 ? 'bottom' : 'right';
+        },
+        resizeCharts() {
+            const legendPos = this.getDoughnutLegendPosition();
+            Object.entries(this.chartInstances).forEach(([key, chart]) => {
+                if (!chart) return;
+                if (chart.config?.type === 'doughnut' && chart.options?.plugins?.legend) {
+                    if (chart.options.plugins.legend.position !== legendPos) {
+                        chart.options.plugins.legend.position = legendPos;
+                    }
+                }
+                chart.resize();
+                chart.update('none');
             });
         },
         async loadPageData(page) {
-            switch(page) {
+            switch (page) {
                 case 'dashboard':
                     await this.loadDashboardData();
                     break;
@@ -315,7 +700,7 @@ createApp({
                 this.dashboardStats.domainCount = Number(rawDomainCount) || 1;
 
                 this.dashboardStats.blockRate = stats.block_rate || stats.blockRate || (totalReq > 0 ? ((blockedReq / totalReq) * 100).toFixed(2) + '%' : '0%');
-                this.dashboardStats.reportTime = stats.report_time || stats.reportTime || new Date().toLocaleString();
+                this.dashboardStats.reportTime = stats.report_time || stats.reportTime || new Date().toLocaleString('zh-CN');
                 this.dashboardStats.attackTypesList = typesList;
 
                 const rawTargets = stats.attack_targets || stats.attackTargets;
@@ -331,7 +716,7 @@ createApp({
                 };
 
                 const rawTrend = stats.attack_trend || stats.attackTrend || {};
-                const trendHours = toArray(rawTrend.hours).length ? rawTrend.hours : Array.from({length: 24}, (_, i) => `${String(i).padStart(2, '0')}:00`);
+                const trendHours = toArray(rawTrend.hours).length ? rawTrend.hours : Array.from({ length: 24 }, (_, i) => `${String(i).padStart(2, '0')}:00`);
                 this.dashboardStats.attackTrend = {
                     hours: trendHours,
                     vuln: toArray(rawTrend.vuln).length ? rawTrend.vuln : new Array(trendHours.length).fill(0),
@@ -355,9 +740,9 @@ createApp({
                 this.dashboardStats.recentAttacks = toArray(stats.recent_attacks ?? stats.recentAttacks);
 
                 // 流量画像数据
-                this.trafficProfileData.systemTypes = (stats.os_distribution && typeof stats.os_distribution === 'object' && !Array.isArray(stats.os_distribution)) ? stats.os_distribution : {};
-                this.trafficProfileData.hosts = (stats.host_distribution && typeof stats.host_distribution === 'object' && !Array.isArray(stats.host_distribution)) ? stats.host_distribution : {};
-                this.trafficProfileData.statusCodes = (stats.status_distribution && typeof stats.status_distribution === 'object' && !Array.isArray(stats.status_distribution)) ? stats.status_distribution : {};
+                this.trafficProfileData.systemTypes = (stats.os_distribution && typeof stats.os_distribution === 'object' && !Array.isArray(stats.os_distribution)) ? { ...stats.os_distribution } : {};
+                this.trafficProfileData.hosts = (stats.host_distribution && typeof stats.host_distribution === 'object' && !Array.isArray(stats.host_distribution)) ? { ...stats.host_distribution } : {};
+                this.trafficProfileData.statusCodes = (stats.status_distribution && typeof stats.status_distribution === 'object' && !Array.isArray(stats.status_distribution)) ? { ...stats.status_distribution } : {};
 
                 let topIps = stats.top_ips || stats.topIps || {};
                 if (Array.isArray(topIps)) {
@@ -371,7 +756,6 @@ createApp({
                 }
                 this.trafficProfileData.topIps = topIps;
 
-                // 操作系统统计：合并 unknown
                 if (this.trafficProfileData.systemTypes['unknown'] !== undefined || this.trafficProfileData.systemTypes['Unknown'] !== undefined) {
                     const mergedUnknown = (Number(this.trafficProfileData.systemTypes['unknown']) || 0) + (Number(this.trafficProfileData.systemTypes['Unknown']) || 0);
                     delete this.trafficProfileData.systemTypes['unknown'];
@@ -382,7 +766,11 @@ createApp({
 
                 this.$nextTick(() => {
                     if (this.currentPage === 'dashboard') {
-                        this.renderAllCharts();
+                        if (this.dashboardTab === 'threat') {
+                            this.renderThreatCharts();
+                        } else {
+                            this.renderTrafficCharts();
+                        }
                     }
                 });
 
@@ -391,14 +779,18 @@ createApp({
             }
         },
 
-        renderAllCharts() {
+        destroyChart(key) {
+            if (this.chartInstances[key]) {
+                this.chartInstances[key].destroy();
+                delete this.chartInstances[key];
+            }
+        },
+
+        renderThreatCharts() {
             this.drawAttackTypeChart();
             this.drawRadarChart();
             this.drawLineTrendChart();
             this.drawGeoBarChart();
-            if (this.showTrafficProfile) {
-                this.renderTrafficCharts();
-            }
         },
 
         // 1. 攻击类型环形图 (Doughnut)
@@ -408,34 +800,22 @@ createApp({
 
             const list = Array.isArray(this.dashboardStats.attackTypesList) ? this.dashboardStats.attackTypesList : [];
             if (list.length === 0) {
-                if (this.chartInstances['attackTypeChart']) {
-                    this.chartInstances['attackTypeChart'].destroy();
-                    delete this.chartInstances['attackTypeChart'];
-                }
-                const ctx = canvas.getContext('2d');
-                if (ctx) {
-                    ctx.clearRect(0, 0, canvas.width, canvas.height);
-                    ctx.fillStyle = '#94a3b8';
-                    ctx.font = '13px sans-serif';
-                    ctx.textAlign = 'center';
-                    ctx.textBaseline = 'middle';
-                    const x = (canvas.offsetWidth || canvas.width || 300) / 2;
-                    const y = (canvas.offsetHeight || canvas.height || 240) / 2;
-                    ctx.fillText('暂无攻击类型记录', x, y);
-                }
+                this.destroyChart('attackTypeChart');
                 return;
             }
 
-            const labels = list.map(item => item.name);
-            const values = list.map(item => item.value);
-            const percentages = list.map(item => item.percent || '');
+            const aggregated = aggregateTopEntries(list.map(item => [item.name, Number(item.value) || 0]), 8);
+            const labels = aggregated.map(([name]) => name);
+            const values = aggregated.map(([, value]) => value);
             const bgColors = labels.map((_, idx) => this.chartColors[idx % this.chartColors.length]);
+            const legendPos = this.getDoughnutLegendPosition();
 
             if (this.chartInstances['attackTypeChart']) {
                 const chart = this.chartInstances['attackTypeChart'];
                 chart.data.labels = labels;
                 chart.data.datasets[0].data = values;
                 chart.data.datasets[0].backgroundColor = bgColors;
+                chart.options.plugins.legend.position = legendPos;
                 chart.update();
             } else {
                 this.chartInstances['attackTypeChart'] = markRaw(new Chart(canvas, {
@@ -456,7 +836,7 @@ createApp({
                         cutout: '62%',
                         plugins: {
                             legend: {
-                                position: 'right',
+                                position: legendPos,
                                 labels: {
                                     boxWidth: 10,
                                     boxHeight: 10,
@@ -475,8 +855,11 @@ createApp({
                                 cornerRadius: 8,
                                 callbacks: {
                                     label: function(ctx) {
-                                        const p = percentages[ctx.dataIndex] ? ` (${percentages[ctx.dataIndex]})` : '';
-                                        return ` ${ctx.label}: ${ctx.raw} 次${p}`;
+                                        const dataArr = ctx.dataset.data || [];
+                                        const total = dataArr.reduce((sum, v) => sum + (Number(v) || 0), 0);
+                                        const val = Number(ctx.raw) || 0;
+                                        const pct = total > 0 ? ((val / total) * 100).toFixed(1) + '%' : '0%';
+                                        return ` ${ctx.label}: ${val.toLocaleString('en-US')} 次 (${pct})`;
                                     }
                                 }
                             }
@@ -555,13 +938,13 @@ createApp({
             }
         },
 
-        // 3. 24小时攻击时序趋势双折线图 (Line)
+        // 3. 攻击时序趋势双折线图 (Line)
         drawLineTrendChart() {
             const canvas = this.$refs.attackTrendChart;
             if (!canvas) return;
 
             const trend = this.dashboardStats.attackTrend || {};
-            const hours = Array.isArray(trend.hours) && trend.hours.length ? trend.hours : Array.from({length: 24}, (_, i) => `${String(i).padStart(2, '0')}:00`);
+            const hours = Array.isArray(trend.hours) && trend.hours.length ? trend.hours : Array.from({ length: 24 }, (_, i) => `${String(i).padStart(2, '0')}:00`);
             const vulnData = Array.isArray(trend.vuln) && trend.vuln.length ? trend.vuln : new Array(hours.length).fill(0);
             const ccData = Array.isArray(trend.cc) && trend.cc.length ? trend.cc : new Array(hours.length).fill(0);
 
@@ -633,9 +1016,9 @@ createApp({
                         scales: {
                             x: {
                                 grid: { display: false },
-                                ticks: { 
-                                    color: '#64748b', 
-                                    font: { size: 10, family: 'inherit' },
+                                ticks: {
+                                    color: '#64748b',
+                                    font: { size: 11, family: 'inherit' },
                                     maxRotation: 0,
                                     autoSkip: true,
                                     maxTicksLimit: 12
@@ -644,10 +1027,10 @@ createApp({
                             y: {
                                 beginAtZero: true,
                                 grid: { color: '#f1f5f9' },
-                                ticks: { 
-                                    color: '#64748b', 
-                                    font: { size: 11, family: 'inherit' }, 
-                                    precision: 0 
+                                ticks: {
+                                    color: '#64748b',
+                                    font: { size: 11, family: 'inherit' },
+                                    precision: 0
                                 }
                             }
                         }
@@ -663,27 +1046,12 @@ createApp({
 
             const geoList = (Array.isArray(this.dashboardStats.attackGeo) ? this.dashboardStats.attackGeo : []).slice(0, 10);
             if (geoList.length === 0) {
-                if (this.chartInstances['attackGeoChart']) {
-                    this.chartInstances['attackGeoChart'].destroy();
-                    delete this.chartInstances['attackGeoChart'];
-                }
-                const ctx = canvas.getContext('2d');
-                if (ctx) {
-                    ctx.clearRect(0, 0, canvas.width, canvas.height);
-                    ctx.fillStyle = '#94a3b8';
-                    ctx.font = '13px sans-serif';
-                    ctx.textAlign = 'center';
-                    ctx.textBaseline = 'middle';
-                    const x = (canvas.offsetWidth || canvas.width || 300) / 2;
-                    const y = (canvas.offsetHeight || canvas.height || 240) / 2;
-                    ctx.fillText('暂无归属地统计', x, y);
-                }
+                this.destroyChart('attackGeoChart');
                 return;
             }
 
             const labels = geoList.map(item => item.name);
-            const values = geoList.map(item => item.value);
-            const percentages = geoList.map(item => item.percent || '');
+            const values = geoList.map(item => Number(item.value) || 0);
             const bgColors = labels.map((_, idx) => this.chartColors[idx % this.chartColors.length]);
 
             if (this.chartInstances['attackGeoChart']) {
@@ -719,8 +1087,11 @@ createApp({
                                 cornerRadius: 8,
                                 callbacks: {
                                     label: function(ctx) {
-                                        const p = percentages[ctx.dataIndex] ? ` (${percentages[ctx.dataIndex]})` : '';
-                                        return ` 拦截: ${ctx.raw} 次${p}`;
+                                        const dataArr = ctx.dataset.data || [];
+                                        const total = dataArr.reduce((sum, v) => sum + (Number(v) || 0), 0);
+                                        const val = Number(ctx.raw) || 0;
+                                        const pct = total > 0 ? ((val / total) * 100).toFixed(1) + '%' : '0%';
+                                        return ` 拦截: ${val.toLocaleString('en-US')} 次 (${pct})`;
                                     }
                                 }
                             }
@@ -728,17 +1099,17 @@ createApp({
                         scales: {
                             x: {
                                 grid: { color: '#f1f5f9' },
-                                ticks: { 
-                                    color: '#64748b', 
-                                    font: { size: 10, family: 'inherit' }, 
-                                    precision: 0 
+                                ticks: {
+                                    color: '#64748b',
+                                    font: { size: 11, family: 'inherit' },
+                                    precision: 0
                                 }
                             },
                             y: {
                                 grid: { display: false },
-                                ticks: { 
-                                    color: '#334155', 
-                                    font: { size: 11, weight: '500', family: 'inherit' } 
+                                ticks: {
+                                    color: '#334155',
+                                    font: { size: 11, weight: '500', family: 'inherit' }
                                 }
                             }
                         }
@@ -747,7 +1118,7 @@ createApp({
             }
         },
 
-        // 5. 基础访问流量画像 (原有 4 个图表)
+        // 5. 基础访问流量画像
         renderTrafficCharts() {
             const systemTypes = this.trafficProfileData.systemTypes || {};
             const hosts = this.trafficProfileData.hosts || {};
@@ -757,7 +1128,7 @@ createApp({
             this.drawPieChart('systemTypeChart', systemTypes, '系统类型');
             this.drawPieChart('hostChart', hosts, 'HOST');
             this.drawBarChart('statusCodeChart', statusCodes, '状态码');
-            
+
             const topIpsData = {};
             if (topIps && typeof topIps === 'object') {
                 Object.entries(topIps)
@@ -771,37 +1142,25 @@ createApp({
         drawPieChart(refName, data, label) {
             const canvas = this.$refs[refName];
             if (!canvas) return;
-            
-            const entries = Object.entries(data || {});
-            
-            if (entries.length === 0) {
-                if (this.chartInstances[refName]) {
-                    this.chartInstances[refName].destroy();
-                    delete this.chartInstances[refName];
-                }
-                const ctx = canvas.getContext('2d');
-                if (ctx) {
-                    ctx.clearRect(0, 0, canvas.width, canvas.height);
-                    ctx.fillStyle = '#94a3b8';
-                    ctx.font = '13px sans-serif';
-                    ctx.textAlign = 'center';
-                    ctx.textBaseline = 'middle';
-                    const x = (canvas.offsetWidth || canvas.width || 300) / 2;
-                    const y = (canvas.offsetHeight || canvas.height || 240) / 2;
-                    ctx.fillText('暂无分布数据', x, y);
-                }
+
+            const rawEntries = Object.entries(data || {});
+            if (rawEntries.length === 0) {
+                this.destroyChart(refName);
                 return;
             }
 
+            const entries = aggregateTopEntries(rawEntries, 8);
             const labels = entries.map(([name]) => name);
-            const values = entries.map(([, value]) => value);
+            const values = entries.map(([, value]) => Number(value) || 0);
             const bgColors = labels.map((_, idx) => this.chartColors[idx % this.chartColors.length]);
+            const legendPos = this.getDoughnutLegendPosition();
 
             if (this.chartInstances[refName]) {
                 const chart = this.chartInstances[refName];
                 chart.data.labels = labels;
                 chart.data.datasets[0].data = values;
                 chart.data.datasets[0].backgroundColor = bgColors;
+                chart.options.plugins.legend.position = legendPos;
                 chart.update();
             } else {
                 this.chartInstances[refName] = markRaw(new Chart(canvas, {
@@ -809,6 +1168,7 @@ createApp({
                     data: {
                         labels: labels,
                         datasets: [{
+                            label: label,
                             data: values,
                             backgroundColor: bgColors,
                             borderWidth: 2,
@@ -822,7 +1182,7 @@ createApp({
                         cutout: '62%',
                         plugins: {
                             legend: {
-                                position: 'right',
+                                position: legendPos,
                                 labels: {
                                     boxWidth: 10,
                                     boxHeight: 10,
@@ -838,7 +1198,16 @@ createApp({
                                 titleFont: { size: 12, weight: '600' },
                                 bodyFont: { size: 12 },
                                 padding: { top: 8, bottom: 8, left: 12, right: 12 },
-                                cornerRadius: 8
+                                cornerRadius: 8,
+                                callbacks: {
+                                    label: function(ctx) {
+                                        const dataArr = ctx.dataset.data || [];
+                                        const total = dataArr.reduce((sum, v) => sum + (Number(v) || 0), 0);
+                                        const val = Number(ctx.raw) || 0;
+                                        const pct = total > 0 ? ((val / total) * 100).toFixed(1) + '%' : '0%';
+                                        return ` ${ctx.label}: ${val.toLocaleString('en-US')} (${pct})`;
+                                    }
+                                }
                             }
                         }
                     }
@@ -849,30 +1218,15 @@ createApp({
         drawBarChart(refName, data, label) {
             const canvas = this.$refs[refName];
             if (!canvas) return;
-            
-            const entries = Object.entries(data || {});
 
+            const entries = Object.entries(data || {});
             if (entries.length === 0) {
-                if (this.chartInstances[refName]) {
-                    this.chartInstances[refName].destroy();
-                    delete this.chartInstances[refName];
-                }
-                const ctx = canvas.getContext('2d');
-                if (ctx) {
-                    ctx.clearRect(0, 0, canvas.width, canvas.height);
-                    ctx.fillStyle = '#94a3b8';
-                    ctx.font = '13px sans-serif';
-                    ctx.textAlign = 'center';
-                    ctx.textBaseline = 'middle';
-                    const x = (canvas.offsetWidth || canvas.width || 300) / 2;
-                    const y = (canvas.offsetHeight || canvas.height || 240) / 2;
-                    ctx.fillText('暂无统计数据', x, y);
-                }
+                this.destroyChart(refName);
                 return;
             }
 
             const labels = entries.map(([name]) => name);
-            const values = entries.map(([, value]) => value);
+            const values = entries.map(([, value]) => Number(value) || 0);
 
             if (this.chartInstances[refName]) {
                 const chart = this.chartInstances[refName];
@@ -910,19 +1264,19 @@ createApp({
                         scales: {
                             x: {
                                 grid: { display: false },
-                                ticks: { 
-                                    color: '#64748b', 
-                                    font: { size: 10, family: 'inherit' },
+                                ticks: {
+                                    color: '#64748b',
+                                    font: { size: 11, family: 'inherit' },
                                     maxRotation: 45,
                                     minRotation: 0
                                 }
                             },
                             y: {
                                 grid: { color: '#f1f5f9' },
-                                ticks: { 
-                                    color: '#64748b', 
-                                    font: { size: 11, family: 'inherit' }, 
-                                    precision: 0 
+                                ticks: {
+                                    color: '#64748b',
+                                    font: { size: 11, family: 'inherit' },
+                                    precision: 0
                                 }
                             }
                         }
@@ -953,26 +1307,29 @@ createApp({
         toggleAttacksExpanded() {
             this.isAttacksExpanded = !this.isAttacksExpanded;
         },
-        toggleTrafficProfile() {
-            this.showTrafficProfile = !this.showTrafficProfile;
-            if (this.showTrafficProfile) {
-                this.$nextTick(() => {
-                    this.renderTrafficCharts();
-                });
-            }
-        },
         async addIpToBlacklist(ipItem) {
-            const ip = typeof ipItem === 'string' ? ipItem : ipItem.ip;
-            if (!ip) return;
-            if (!confirm(`确定要将恶意 IP [${ip}] 添加至黑名单并阻断其所有访问吗？`)) return;
+            const ip = (typeof ipItem === 'string' ? ipItem : ipItem?.ip || '').trim();
+            if (!ip || this.blockingIps[ip]) return;
 
+            const confirmed = await this.openConfirm({
+                title: '加入 IP 黑名单',
+                message: `确定要将恶意 IP [${ip}] 添加至黑名单并立即阻断其所有访问吗？`,
+                confirmText: '确认加黑',
+                cancelText: '取消',
+                danger: true
+            });
+            if (!confirmed) return;
+
+            this.blockingIps[ip] = true;
             try {
                 const fileData = await this.apiRequest('/api/read-file?file=blackIp');
-                let content = fileData?.content || fileData || '';
+                const content = typeof fileData === 'string'
+                    ? fileData
+                    : (fileData && typeof fileData.content === 'string' ? fileData.content : '');
                 const lines = content.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
                 if (lines.includes(ip)) {
                     this.showToast(`IP ${ip} 已在黑名单列表中`, 'info');
-                    if (typeof ipItem === 'object') ipItem.is_blocked = true;
+                    this.markIpBlockedLocally(ip, ipItem);
                     return;
                 }
                 lines.push(ip);
@@ -982,31 +1339,41 @@ createApp({
                     body: JSON.stringify({ file: 'blackIp', content: newContent })
                 });
 
-                if (typeof ipItem === 'object') ipItem.is_blocked = true;
-                ['all', 'vuln', 'cc'].forEach(k => {
-                    const arr = this.dashboardStats.maliciousIps && this.dashboardStats.maliciousIps[k];
-                    if (Array.isArray(arr)) {
-                        arr.forEach(item => {
-                            if (item && item.ip === ip) item.is_blocked = true;
-                        });
-                    }
-                });
-                const rec = this.dashboardStats.recentAttacks;
-                if (Array.isArray(rec)) {
-                    rec.forEach(item => {
-                        if (item && item.ip === ip) item.is_blocked = true;
-                    });
+                this.markIpBlockedLocally(ip, ipItem);
+                if (!this.isListDirty('blackIp')) {
+                    this.listContents.blackIp = newContent;
+                    this.savedListContents.blackIp = newContent;
                 }
-
                 this.showToast(`已将恶意 IP ${ip} 加入黑名单，防护即时生效`, 'success');
             } catch (err) {
                 this.showToast(`加入黑名单失败: ${err.message}`, 'error');
+            } finally {
+                delete this.blockingIps[ip];
+            }
+        },
+        markIpBlockedLocally(ip, ipItem) {
+            if (ipItem && typeof ipItem === 'object') ipItem.is_blocked = true;
+            ['all', 'vuln', 'cc'].forEach(k => {
+                const arr = this.dashboardStats.maliciousIps && this.dashboardStats.maliciousIps[k];
+                if (Array.isArray(arr)) {
+                    arr.forEach(item => {
+                        if (item && item.ip === ip) item.is_blocked = true;
+                    });
+                }
+            });
+            const rec = this.dashboardStats.recentAttacks;
+            if (Array.isArray(rec)) {
+                rec.forEach(item => {
+                    if (item && item.ip === ip) item.is_blocked = true;
+                });
             }
         },
         viewAttackDetail(attack) {
             this.modal.title = `拦截事件明细 [${attack.attack_type || attack.type || attack.raw_type || attack.rule || '高危攻击'}]`;
             this.modal.content = JSON.stringify(attack, null, 2);
             this.modal.type = 'log';
+            this.modal.rawObject = attack;
+            this.modalCopied = false;
             this.modal.show = true;
         },
 
@@ -1033,59 +1400,140 @@ createApp({
             }
         },
         async toggleRule(file, enabled) {
+            if (this.togglingRules[file]) return;
+            this.togglingRules[file] = true;
             try {
                 await this.apiRequest(`/api/rules/${file}`, {
                     method: 'PUT',
                     body: JSON.stringify({ enabled })
                 });
-                this.showToast(`规则已${enabled ? '启用' : '禁用'}，请重载配置使其生效`, 'success');
+                this.setPendingReload(true);
+                this.showToast(`规则已${enabled ? '启用' : '禁用'}，请点击顶部横幅重载配置生效`, 'success');
             } catch (error) {
-                this.showToast('操作失败: ' + error.message, 'error');
                 await this.loadRules();
+            } finally {
+                delete this.togglingRules[file];
             }
         },
         async viewRule(file) {
             try {
                 const data = await this.apiRequest(`/api/rules/${file}`);
                 this.modal.title = `规则源文件: ${file}`;
-                this.modal.content = data.content;
+                this.modal.content = data?.content || '';
                 this.modal.type = 'rule';
+                this.modal.rawObject = null;
+                this.modalCopied = false;
                 this.modal.show = true;
             } catch (error) {
-                this.showToast('加载规则内容失败', 'error');
+                // apiRequest already displayed toast
             }
         },
         async reloadConfig() {
+            if (this.reloadingConfig) return;
+            this.reloadingConfig = true;
             try {
                 const result = await this.apiRequest('/api/reload-config', { method: 'POST' });
-                this.showToast((result && result.message) || 'WAF 配置已成功重载', 'success');
+                this.setPendingReload(false);
+                this.showToast((result && result.message) || 'WAF 配置已成功重载生效', 'success');
             } catch (error) {
-                this.showToast('重载失败: ' + error.message, 'error');
+                // apiRequest already displayed toast
+            } finally {
+                this.reloadingConfig = false;
             }
         },
 
         // --- Lists Methods ---
+        getListCount(fileKey) {
+            const text = this.listContents[fileKey] || '';
+            return text.split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('#')).length;
+        },
+        isListDirty(fileKey) {
+            return (this.listContents[fileKey] || '') !== (this.savedListContents[fileKey] || '');
+        },
+        validateListContent(fileKey, text) {
+            const lines = (text || '').split(/\r?\n/);
+            const invalid = [];
+            const validator = fileKey === 'whitehost' ? isValidHost : isValidIpOrCidr;
+            lines.forEach((rawLine, index) => {
+                const line = rawLine.trim();
+                if (!line || line.startsWith('#')) return;
+                if (!validator(line)) {
+                    invalid.push(`第 ${index + 1} 行 (${line})`);
+                }
+            });
+            return invalid;
+        },
+        cleanList(fileKey) {
+            const raw = this.listContents[fileKey] || '';
+            const seen = new Set();
+            const cleaned = [];
+            let removedDuplicates = 0;
+
+            raw.split(/\r?\n/).forEach(line => {
+                const trimmed = line.trim();
+                if (!trimmed) return;
+                if (trimmed.startsWith('#')) {
+                    cleaned.push(trimmed);
+                    return;
+                }
+                if (seen.has(trimmed)) {
+                    removedDuplicates++;
+                    return;
+                }
+                seen.add(trimmed);
+                cleaned.push(trimmed);
+            });
+
+            this.listContents[fileKey] = cleaned.length ? cleaned.join('\n') + '\n' : '';
+            this.listErrors[fileKey] = '';
+            this.showToast(
+                removedDuplicates > 0 ? `已清理空行并去除 ${removedDuplicates} 条重复项` : '已完成空行整理',
+                'info',
+                2200
+            );
+        },
+        async saveListWithValidation(fileKey) {
+            const content = this.listContents[fileKey] || '';
+            const invalid = this.validateListContent(fileKey, content);
+            if (invalid.length > 0) {
+                const sample = invalid.slice(0, 3).join('、') + (invalid.length > 3 ? ` 等 ${invalid.length} 处` : '');
+                const label = fileKey === 'whitehost' ? '域名格式' : 'IP / CIDR 格式';
+                this.listErrors[fileKey] = `发现无效${label}：${sample}`;
+                this.showToast(`保存前校验未通过：${this.listErrors[fileKey]}`, 'warning', 4500);
+                return;
+            }
+            this.listErrors[fileKey] = '';
+            await this.saveFile(fileKey, content);
+        },
         async loadBlackWhiteLists() {
             try {
                 const [blacklist, whitelist, hostlist] = await Promise.all([
-                    this.apiRequest('/api/read-file?file=blackIp').catch(()=>''),
-                    this.apiRequest('/api/read-file?file=whiteIp').catch(()=>''),
-                    this.apiRequest('/api/read-file?file=whitehost').catch(()=>'')
+                    this.apiRequest('/api/read-file?file=blackIp').catch(() => ''),
+                    this.apiRequest('/api/read-file?file=whiteIp').catch(() => ''),
+                    this.apiRequest('/api/read-file?file=whitehost').catch(() => '')
                 ]);
-                // 空文件内容为空字符串，必须区分字符串与对象，否则整段响应体被赋给 v-model 后显示 [object Object]
                 const toText = (res) => {
                     if (typeof res === 'string') return res;
                     if (res && typeof res === 'object' && typeof res.content === 'string') return res.content;
                     return '';
                 };
-                this.listContents.blackIp = toText(blacklist);
-                this.listContents.whiteIp = toText(whitelist);
-                this.listContents.whitehost = toText(hostlist);
+                const b = toText(blacklist);
+                const w = toText(whitelist);
+                const h = toText(hostlist);
+                this.listContents.blackIp = b;
+                this.listContents.whiteIp = w;
+                this.listContents.whitehost = h;
+                this.savedListContents.blackIp = b;
+                this.savedListContents.whiteIp = w;
+                this.savedListContents.whitehost = h;
+                this.listErrors = { blackIp: '', whiteIp: '', whitehost: '' };
             } catch (error) {
                 this.showToast('加载黑白名单失败', 'error');
             }
         },
         async saveFile(file, content) {
+            if (this.savingFiles[file]) return;
+            this.savingFiles[file] = true;
             try {
                 await this.apiRequest('/api/save-file', {
                     method: 'POST',
@@ -1093,19 +1541,31 @@ createApp({
                 });
                 const hotReloadFiles = ['blackIp', 'whiteIp', 'whitehost'];
                 if (hotReloadFiles.includes(file)) {
+                    this.savedListContents[file] = content;
                     this.showToast(`文件 ${file} 已保存并即时生效`, 'success');
                 } else {
-                    this.showToast(`文件 ${file} 已保存，请重载配置使其生效`, 'success');
+                    this.savedConfigContent = content;
+                    this.setPendingReload(true);
+                    this.showToast(`文件 ${file} 已保存，请点击顶部横幅重载配置使其生效`, 'success');
                 }
             } catch (error) {
-                this.showToast('保存失败: ' + error.message, 'error');
+                // apiRequest already displayed toast
+            } finally {
+                this.savingFiles[file] = false;
             }
         },
 
         // --- Logs Methods ---
+        setLogQuickDate(offsetDays) {
+            this.logQuery.date = getTodayString(offsetDays);
+            this.loadLogs();
+        },
         async loadLogs() {
             try {
-                const logsData = await this.apiRequest(`/api/logs?host=${encodeURIComponent(this.logQuery.host)}&date=${encodeURIComponent(this.logQuery.date)}&limit=100`);
+                const limit = Number(this.logQuery.limit) || 100;
+                const logsData = await this.apiRequest(
+                    `/api/logs?host=${encodeURIComponent(this.logQuery.host)}&date=${encodeURIComponent(this.logQuery.date)}&limit=${limit}`
+                );
                 let parsedLogs = [];
                 if (Array.isArray(logsData)) {
                     parsedLogs = logsData.map(line => {
@@ -1115,33 +1575,30 @@ createApp({
                 this.logs = parsedLogs;
             } catch (error) {
                 this.logs = [];
-                this.showToast('加载日志失败', 'error');
             }
         },
         viewLogDetail(log) {
             this.modal.title = '安全事件详情';
             this.modal.content = JSON.stringify(log, null, 2);
             this.modal.type = 'log';
+            this.modal.rawObject = log;
+            this.modalCopied = false;
             this.modal.show = true;
         },
 
         // --- Settings Methods ---
         async loadConfig() {
+            this.configLoadError = '';
             try {
-                const response = await fetch('/api/read-file?file=waf.conf');
-                const result = await response.json();
-                if (response.ok && result.data) {
-                    this.configContent = result.data.content || result.data;
-                } else {
-                    const fileResponse = await fetch('../waf.conf');
-                    if (fileResponse.ok) {
-                        this.configContent = await fileResponse.text();
-                    } else {
-                        throw new Error('无法加载配置文件');
-                    }
-                }
+                const data = await this.apiRequest('/api/read-file?file=waf.conf');
+                if (data === null) return; // 401 redirected
+                const text = typeof data === 'string'
+                    ? data
+                    : (data && typeof data.content === 'string' ? data.content : '');
+                this.configContent = text;
+                this.savedConfigContent = text;
             } catch (error) {
-                this.configContent = '# 加载失败\n# 请检查文件路径和权限';
+                this.configLoadError = error.message || '无法读取 conf.d/waf.conf，请检查后端权限或服务状态';
             }
         },
 
@@ -1154,35 +1611,50 @@ createApp({
             }
         },
         async logout() {
-            if (!confirm('确定要安全退出管理后台吗?')) return;
+            const confirmed = await this.openConfirm({
+                title: '退出管理控制台',
+                message: '确定要安全退出当前管理员会话吗？',
+                confirmText: '退出登录',
+                cancelText: '取消',
+                danger: true
+            });
+            if (!confirmed) return;
+
             try {
                 await this.apiRequest('/api/logout', { method: 'POST' });
                 sessionStorage.removeItem('csrf_token');
+                sessionStorage.removeItem('admin_username');
+                sessionStorage.removeItem(PENDING_RELOAD_KEY);
                 window.location.href = 'login.html';
             } catch (error) {
-                this.showToast('退出失败', 'error');
+                // apiRequest already displayed toast
             }
         }
     },
     mounted() {
         this.checkAuth();
         this.loadPageData(this.currentPage);
-        
-        // Timer for dashboard
-        setInterval(() => {
-            if (this.currentPage === 'dashboard') {
+
+        // 30s auto-refresh timer for dashboard
+        this.refreshTimer = setInterval(() => {
+            if (this.currentPage === 'dashboard' && this.autoRefreshEnabled && !document.hidden) {
                 this.loadDashboardData(true);
             }
         }, 30000);
 
-        // Window resize listener for responsive charts
         window.addEventListener('resize', this.resizeCharts);
-
-        // Global keyboard listener
         window.addEventListener('keydown', this.handleKeydown);
+        window.addEventListener('hashchange', this.handleHashChange);
+        window.addEventListener('beforeunload', this.handleBeforeUnload);
     },
     beforeUnmount() {
+        if (this.refreshTimer) clearInterval(this.refreshTimer);
+        if (this.modalCopyTimer) clearTimeout(this.modalCopyTimer);
+        Object.values(this.toastTimers).forEach(t => clearTimeout(t));
+        Object.keys(this.chartInstances).forEach(k => this.destroyChart(k));
         window.removeEventListener('resize', this.resizeCharts);
         window.removeEventListener('keydown', this.handleKeydown);
+        window.removeEventListener('hashchange', this.handleHashChange);
+        window.removeEventListener('beforeunload', this.handleBeforeUnload);
     }
 }).mount('#app');

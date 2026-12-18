@@ -16,15 +16,19 @@
 
 ```
 conf.d/admin/
-├── index.html            # 主页面（仪表盘、规则、IP、日志、设置）
-├── login.html            # 登录页面
-├── styles.css            # 全局基础样式与专属微交互
-├── app.js                # 主应用逻辑
-├── login.js              # 登录逻辑
-├── vue.global.prod.js    # 本地 Vue 3 全局运行时（离线独立引入）
-├── chart.min.js          # 本地 Chart.js 运行时（离线独立引入）
-├── tailwind.min.js       # 本地 Tailwind CSS 运行时（离线独立引入）
-└── README.md             # 说明文档
+├── index.html                  # 主页面（仪表盘、规则、黑白名单、日志、设置）
+├── login.html                  # 登录页面
+├── check.html                  # 系统健康自检页面
+├── static/
+│   ├── css/
+│   │   └── styles.css          # 全局基础样式与专属微交互
+│   └── js/
+│       ├── app.js              # 主应用逻辑
+│       ├── login.js            # 登录逻辑
+│       ├── vue.global.prod.js  # 本地 Vue 3 全局运行时（离线独立引入）
+│       ├── chart.min.js        # 本地 Chart.js 运行时（离线独立引入）
+│       └── tailwind.min.js     # 本地 Tailwind CSS v3 运行时（离线独立引入）
+└── README.md                   # 说明文档
 ```
 
 ## 功能模块
@@ -129,7 +133,7 @@ http://localhost:9520/
 1. 打开浏览器开发者工具
 2. 查看 Console 面板的日志输出
 3. 查看 Network 面板的 API 请求
-4. 访问 `http://localhost:9520/debug.html` 使用调试工具测试 API
+4. 访问 `http://localhost:9520/check.html` 使用系统自检工具探测核心 API 连通性与响应耗时
 
 ### 常见问题
 
