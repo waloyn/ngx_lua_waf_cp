@@ -117,6 +117,8 @@ createApp({
             // Dashboard data & view controls
             dashboardTab: 'threat',
             autoRefreshEnabled: true,
+            autoRefreshInterval: 30,
+            autoRefreshCountdown: 30,
             refreshTimer: null,
             statsPeriod: 'day',
             periodOptions: [
@@ -603,6 +605,9 @@ createApp({
         },
         toggleAutoRefresh() {
             this.autoRefreshEnabled = !this.autoRefreshEnabled;
+            if (this.autoRefreshEnabled) {
+                this.autoRefreshCountdown = this.autoRefreshInterval;
+            }
             this.showToast(
                 this.autoRefreshEnabled ? '已恢复 30 秒自动刷新' : '已暂停仪表盘自动刷新',
                 'info',
@@ -660,6 +665,7 @@ createApp({
             return list.length;
         },
         async loadDashboardData(silent = false) {
+            this.autoRefreshCountdown = this.autoRefreshInterval;
             try {
                 const stats = await this.apiRequest(`/api/stats?period=${encodeURIComponent(this.statsPeriod)}`, {}, silent);
                 if (!stats || typeof stats !== 'object') return;
@@ -1635,12 +1641,17 @@ createApp({
         this.checkAuth();
         this.loadPageData(this.currentPage);
 
-        // 30s auto-refresh timer for dashboard
+        // 30s auto-refresh countdown timer for dashboard
         this.refreshTimer = setInterval(() => {
             if (this.currentPage === 'dashboard' && this.autoRefreshEnabled && !document.hidden) {
-                this.loadDashboardData(true);
+                if (this.autoRefreshCountdown > 1) {
+                    this.autoRefreshCountdown -= 1;
+                } else {
+                    this.autoRefreshCountdown = this.autoRefreshInterval;
+                    this.loadDashboardData(true);
+                }
             }
-        }, 30000);
+        }, 1000);
 
         window.addEventListener('resize', this.resizeCharts);
         window.addEventListener('keydown', this.handleKeydown);
