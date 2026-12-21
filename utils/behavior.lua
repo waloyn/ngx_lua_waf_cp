@@ -65,7 +65,7 @@ local function is_chromium_ua(lower_ua)
         or string.find(lower_ua, "edg/", 1, true) ~= nil
 end
 
--- 解析并更新请求间隔状态，返回评分增量与原因
+-- 读取并更新请求间隔状态，返回评分增量与原因
 local function evaluate_timing(ctx, score, reasons)
     local shared = ngx and ngx.shared and ngx.shared[DICT_NAME]
     if not shared then
@@ -73,7 +73,7 @@ local function evaluate_timing(ctx, score, reasons)
     end
 
     local now = ngx.now()
-    local key = STATE_PREFIX .. tostring(ctx.ip or "unknown")
+    local key = STATE_PREFIX .. tostring(ctx.ip_key or ctx.ip or "unknown")
     local last_ts, last_gap, reg = 0, -1, 0
 
     local raw = shared:get(key)

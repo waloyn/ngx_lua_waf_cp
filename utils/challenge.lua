@@ -145,6 +145,10 @@ local function read_cookie()
     return nil
 end
 
+local function client_ip_key(ctx)
+    return tostring((ctx and (ctx.ip_key or ctx.ip)) or "unknown")
+end
+
 -- 校验通行 Cookie 是否有效（签名 + IP 绑定 + 过期时间）
 function _M.is_passed(ctx)
     if cfg_num('cc_challenge_ttl', 1800) <= 0 then
@@ -161,7 +165,7 @@ function _M.is_passed(ctx)
     if not exp or exp < now or exp > now + 86400 * 7 then
         return false
     end
-    local expect = signature(ctx.ip, exp, rand)
+    local expect = signature(client_ip_key(ctx), exp, rand)
     return security.equal(expect, sig)
 end
 
@@ -174,7 +178,8 @@ local function pass_cookie(ctx)
     local ttl = math.max(1, math.min(86400 * 7, math.floor(raw_ttl)))
     local exp = ngx.time() + ttl
     local rand = random_hex(8)
-    local value = tostring(exp) .. "." .. rand .. "." .. signature(ctx.ip, exp, rand)
+    local ip_key = client_ip_key(ctx)
+    local value = tostring(exp) .. "." .. rand .. "." .. signature(ip_key, exp, rand)
     local cookie = COOKIE_NAME .. "=" .. value .. "; Path=/; Max-Age=" .. ttl .. "; HttpOnly; SameSite=Lax"
     if ngx.var and ngx.var.scheme == "https" then
         cookie = cookie .. "; Secure"
@@ -222,7 +227,7 @@ local function choose_type(ctx, opts)
         return order[1]
     end
     local prefix = (opts.reason == "behavior") and BEH_COUNTER_PREFIX or CC_COUNTER_PREFIX
-    local count = tonumber(dict:get(prefix .. tostring(ctx.ip or "unknown"))) or 0
+    local count = tonumber(dict:get(prefix .. client_ip_key(ctx))) or 0
     local idx = math.min(count + 1, #order)
     return order[idx]
 end
@@ -235,7 +240,7 @@ local function bump_challenge_level(ctx, reason)
     end
     local prefix = (reason == "behavior") and BEH_COUNTER_PREFIX or CC_COUNTER_PREFIX
     local window = math.max(60, cfg_num("cc_challenge_fail_time", 600))
-    local key = prefix .. tostring(ctx.ip or "unknown")
+    local key = prefix .. client_ip_key(ctx)
     dict:incr(key, 1, 0, window)
     dict:expire(key, window)
 end
@@ -380,7 +385,6 @@ input[type=text]:focus{border-color:#3b82f6;box-shadow:0 0 0 3px rgba(59,130,246
 .captcha{display:flex;justify-content:center;margin:6px 0 2px;user-select:none}
 .track{position:relative;height:48px;background:#f1f5f9;border:1px solid #e2e8f0;border-radius:10px;margin-top:18px;overflow:hidden}
 .track .fill{position:absolute;left:0;top:0;bottom:0;width:0;background:#dbeafe}
-.track .gap{position:absolute;top:6px;width:40px;height:34px;border-radius:6px;background:#fff;box-shadow:inset 0 0 0 2px #93c5fd;display:flex;align-items:center;justify-content:center;color:#93c5fd;font-size:12px}
 .thumb{position:absolute;left:0;top:5px;width:42px;height:36px;border-radius:7px;background:linear-gradient(180deg,#60a5fa,#2563eb);box-shadow:0 3px 8px rgba(37,99,235,.35);cursor:grab;display:flex;align-items:center;justify-content:center;touch-action:none}
 .thumb:active{cursor:grabbing}
 .thumb svg{width:18px;height:18px;fill:#fff}
@@ -454,13 +458,45 @@ local function render_redirect(id, back, delay, err)
     return page_wrap("安全验证", "系统正在确认本次访问是否来自真实浏览器。", body)
 end
 
--- 滑块挑战：拖动拼图对齐缺口，答案（目标位置百分比）仅保存在服务端
+-- 滑块挑战：通过服务端生成 SVG 滑槽轨道（避免明文暴露百分比），提交对齐位置 + 拖动耗时 + 轨迹点数
+local function build_slider_svg(target)
+    local width, height = 320, 48
+    local gap_w, gap_h = 40, 34
+    local gap_x = math.floor(width * target / 100 - gap_w / 2)
+    if gap_x < 6 then gap_x = 6 end
+    if gap_x > width - gap_w - 6 then gap_x = width - gap_w - 6 end
+    local gap_y = math.floor((height - gap_h) / 2)
+    -- 仅输出像素级图形与随机装饰（含迷惑背景块），不泄露目标百分比数字
+    local parts = {
+        string.format('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" preserveAspectRatio="none" style="position:absolute;inset:0;width:100%%;height:100%%;pointer-events:none">', width, height),
+        string.format('<rect width="%d" height="%d" fill="#f1f5f9" rx="10"/>', width, height),
+    }
+    for _ = 1, 2 do
+        local dx = math.random(12, width - gap_w - 12)
+        parts[#parts + 1] = string.format(
+            '<rect x="%d" y="%d" width="%d" height="%d" rx="6" fill="#e2e8f0" opacity="0.35"/>',
+            dx, gap_y, gap_w, gap_h)
+    end
+    for _ = 1, 4 do
+        local x1, y1 = math.random(0, width), math.random(0, height)
+        local x2, y2 = math.random(0, width), math.random(0, height)
+        parts[#parts + 1] = string.format(
+            '<line x1="%d" y1="%d" x2="%d" y2="%d" stroke="#cbd5e1" stroke-width="1" opacity="0.45"/>',
+            x1, y1, x2, y2)
+    end
+    parts[#parts + 1] = string.format(
+        '<rect x="%d" y="%d" width="%d" height="%d" rx="6" fill="#ffffff" stroke="#93c5fd" stroke-width="2"/>',
+        gap_x, gap_y, gap_w, gap_h)
+    parts[#parts + 1] = '</svg>'
+    return table.concat(parts)
+end
+
 local function render_slider(id, back, target, err)
     local body = error_banner(err) ..
         '<p class="desc" style="margin-bottom:4px">拖动滑块，使拼图对齐缺口。</p>' ..
         '<div class="track" id="track">' ..
-        '<div class="fill" id="fill"></div>' ..
-        '<div class="gap" id="gap" style="left:calc(' .. tostring(target) .. '% - 20px)"></div>' ..
+        build_slider_svg(target) ..
+        '<div class="fill" id="fill" style="opacity:.45"></div>' ..
         '<div class="thumb" id="thumb"><svg viewBox="0 0 24 24"><path d="M8 5l8 7-8 7V5z"/></svg></div>' ..
         '</div>' ..
         VERIFY_FORM_OPEN ..
@@ -470,14 +506,14 @@ local function render_slider(id, back, target, err)
         '<button type="submit" class="btn" id="btn" style="margin-top:18px" disabled>验证</button>' ..
         '</form>' ..
         '<script>(function(){' ..
-        'var track=document.getElementById("track"),thumb=document.getElementById("thumb"),fill=document.getElementById("fill"),ans=document.getElementById("ans"),btn=document.getElementById("btn"),drag=false,max=0;' ..
-        -- 缺口中心固定落在 target%，滑块中心与之对齐；提交值为滑块中心的百分比
+        'var track=document.getElementById("track"),thumb=document.getElementById("thumb"),fill=document.getElementById("fill"),ans=document.getElementById("ans"),btn=document.getElementById("btn"),drag=false,max=0,t0=0,moves=0,dxsum=0,lastx=0;' ..
+        -- 提交格式：<pct>:<drag_ms>:<move_count>:<path_len>（服务端校验缺口位置、基本交互耗时与轨迹变化）
         'function pct(){var w=track.clientWidth;var c=parseFloat(thumb.style.left||"0")+21;return w>0?Math.round(c/w*100):0}' ..
-        'function set(x){if(x<0)x=0;if(x>max)x=max;thumb.style.left=x+"px";fill.style.width=(x+21)+"px";ans.value=pct()}' ..
+        'function set(x){if(x<0)x=0;if(x>max)x=max;thumb.style.left=x+"px";fill.style.width=(x+21)+"px"}' ..
         'function pos(e){var r=track.getBoundingClientRect();var cx=(e.touches?e.touches[0].clientX:e.clientX);return cx-r.left-21}' ..
-        'function start(e){drag=true;max=track.clientWidth-42;set(pos(e));e.preventDefault()}' ..
-        'function move(e){if(!drag)return;set(pos(e));e.preventDefault()}' ..
-        'function end(){if(!drag)return;drag=false;btn.disabled=false}' ..
+        'function start(e){drag=true;max=track.clientWidth-42;t0=Date.now();moves=0;dxsum=0;lastx=pos(e);set(lastx);e.preventDefault()}' ..
+        'function move(e){if(!drag)return;var nx=pos(e);moves++;dxsum+=Math.abs(nx-lastx);lastx=nx;set(nx);e.preventDefault()}' ..
+        'function end(){if(!drag)return;drag=false;var dt=Math.max(0,Date.now()-t0);ans.value=pct()+":"+dt+":"+moves+":"+Math.round(dxsum);btn.disabled=false}' ..
         'thumb.addEventListener("mousedown",start);document.addEventListener("mousemove",move);document.addEventListener("mouseup",end);' ..
         'thumb.addEventListener("touchstart",start,{passive:false});document.addEventListener("touchmove",move,{passive:false});document.addEventListener("touchend",end);' ..
         'window.addEventListener("resize",function(){max=track.clientWidth-42});' ..
@@ -540,10 +576,11 @@ function _M.issue(ctx, opts)
     local dict = shared()
     if not dict or not secret() then return false, false end
 
-    local ip = tostring(ctx.ip or "")
+    local ip = tostring(ctx.ip_key or ctx.ip or "")
     local ua = behavior_header(ctx, "user-agent") or ""
     local ip_key = CHAL_IP_PREFIX .. ip .. ":" .. ngx.md5(ua)
     local back = safe_back_uri(opts.orig or (ngx.var and ngx.var.request_uri) or "/")
+    local reason = (opts.reason == "behavior") and "behavior" or "cc"
 
     -- 复用同 IP + 同 UA 未过期的挑战：防止攻击者高频刷新页面把共享字典打满
     local now = ngx.now()
@@ -586,15 +623,18 @@ function _M.issue(ctx, opts)
             data1 = tostring(math.max(1, cfg_num("cc_challenge_delay", 5)))
         end
 
-        -- 存储格式：type|ip|issued_at|data1|data2|orig
+        -- 存储格式：type|ip|issued_at|data1|data2|reason|orig
         local packed = table.concat({
-            kind, ip, string.format("%.3f", issued_at), data1, data2, back
+            kind, ip, string.format("%.3f", issued_at), data1, data2, reason, back
         }, "|")
         local stored = dict:safe_set(CHAL_PREFIX .. id, packed, CHAL_TTL)
         if not stored then return false, false end
         if not dict:safe_set(ip_key, id, CHAL_TTL) then dict:delete(CHAL_PREFIX .. id);return false, false end
         ctx.count:addChallengeCount("issued", kind)
-        bump_challenge_level(ctx, opts.reason)
+        -- 失败重试重发时不再重复推高升级计数（仅在首次或新触发下发时递增）
+        if not opts.skip_bump then
+            bump_challenge_level(ctx, reason)
+        end
         created = true
     end
 
@@ -620,10 +660,16 @@ local function parse_challenge_impl(raw)
     if type(raw) ~= "string" then
         return nil
     end
-    local kind, ip, ts, data1, data2, orig =
+    local kind, ip, ts, data1, data2, rest =
         string.match(raw, "^([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|(.*)$")
     if not kind then
         return nil
+    end
+    local reason, orig = "cc", rest or "/"
+    local r_prefix, r_orig = string.match(rest or "", "^([^|]+)|(.*)$")
+    if r_prefix == "cc" or r_prefix == "behavior" then
+        reason = r_prefix
+        orig = r_orig or "/"
     end
     return {
         kind = kind,
@@ -631,6 +677,7 @@ local function parse_challenge_impl(raw)
         ts = tonumber(ts) or 0,
         data1 = data1 or "",
         data2 = data2 or "",
+        reason = reason,
         orig = orig or "/",
     }
 end
@@ -674,8 +721,26 @@ local function verify_answer(chal, answer)
         return (ngx.now() - chal.ts) >= (delay - 0.75)
     elseif chal.kind == "slider" then
         local target = tonumber(chal.data1) or 50
-        local value = tonumber(answer)
-        if not value then
+        -- 要求包含拖动轨迹元组：<pct>:<drag_ms>:<move_count>:<path_len>
+        local pct_s, drag_ms_s, moves_s, path_s = tostring(answer or ""):match("^(%d+):(%d+):(%d+):(%d+)$")
+        if not pct_s then
+            return false
+        end
+        local value = tonumber(pct_s)
+        local drag_ms = tonumber(drag_ms_s)
+        local moves = tonumber(moves_s)
+        local path_len = tonumber(path_s)
+        if not value or not drag_ms or not moves or not path_len then
+            return false
+        end
+        -- 必须具备合理的交互时间、服务端签发到提交间隔、拖动采样点与移动距离
+        if drag_ms < 120 or drag_ms > 60000 then
+            return false
+        end
+        if (ngx.now() - chal.ts) < 0.25 then
+            return false
+        end
+        if moves < 3 or path_len < 20 then
             return false
         end
         return math.abs(value - target) <= 4
@@ -705,8 +770,9 @@ function _M.handle_verify(ctx)
         send_page(render_message("请求无效", "验证请求必须使用 POST 方法。", "/"), 405)
     end
 
+    local ip_key = tostring(ctx.ip_key or ctx.ip or "unknown")
     local rate_dict = shared()
-    local attempts = rate_dict and rate_dict:incr('chalverify:' .. tostring(ctx.ip), 1, 0, 10)
+    local attempts = rate_dict and rate_dict:incr('chalverify:' .. ip_key, 1, 0, 10)
     if not attempts or attempts > 20 then
         send_page(render_message('请求过于频繁', '请稍后重试。', '/'), 429)
     end
@@ -725,54 +791,52 @@ function _M.handle_verify(ctx)
 
     local dict = shared()
     local key = type(id) == "string" and id:match("^[a-f0-9]+$") and (CHAL_PREFIX .. id) or nil
-    if dict and dict:get('block:' .. tostring(ctx.ip)) then
+    if dict and dict:get('block:' .. ip_key) then
         send_page(render_message('访问已限制', '请稍后重试。', '/'), 403)
     end
     local raw = key and #id == 32 and dict and dict:get(key)
     local chal = parse_challenge(raw)
 
-    if not chal or chal.ip ~= tostring(ctx.ip or "") then
+    if not chal or chal.ip ~= ip_key then
         ctx.count:addChallengeCount("failed", "expired")
         send_page(render_message("验证已过期", "验证码已失效，请返回原页面重新访问。", back), 403)
     end
+
+    -- 无论对错立即消费本次挑战 ID，防止同一挑战被反复暴力猜测或残留在共享字典中
+    dict:delete(key)
 
     if not verify_answer(chal, tostring(answer or "")) then
         -- 达到失败上限后直接封禁，阻断暴力尝试
         local fail_window = math.max(60, cfg_num("cc_challenge_fail_time", 600))
         local max_fail = math.max(1, cfg_num("cc_challenge_max_fail", 5))
-        local fail_key = FAIL_PREFIX .. tostring(ctx.ip or "unknown")
+        local fail_key = FAIL_PREFIX .. ip_key
         local fails = dict:incr(fail_key, 1, 0, fail_window) or 1
         dict:expire(fail_key, fail_window)
         ctx.count:addChallengeCount("failed", chal.kind)
 
         if fails >= max_fail then
-            dict:delete(key)
-            dict:set("block:" .. tostring(ctx.ip or ""), 1, fail_window)
+            dict:set("block:" .. ip_key, 1, fail_window)
             ctx:recordRequest("Challenge Failure", "")
             ctx.count:addAttackCount("Challenge Failure", ctx.ip, ctx.host, ngx.var.request_uri)
             send_page(render_message("访问已限制", "验证失败次数过多，请稍后再试。", chal.orig), 403)
         end
 
-        -- 未达上限：重新下发同类型挑战，保留错误提示（复用状态由 issue 内部处理）
+        -- 未达上限：重新下发同类型挑战，保留原始触发原因与错误提示（不重复推进升级级别）
         local reissued = _M.issue(ctx, {
             type = chal.kind,
-            reason = "cc",
+            reason = chal.reason,
             error = "验证失败，请重试。",
             orig = chal.orig,
+            skip_bump = true,
         })
         if not reissued then
             send_page(render_message("验证失败", "请返回原页面重新访问。", chal.orig), 403)
         end
     end
 
-    -- 验证通过：清理失败计数、挑战升级计数与 CC 窗口，签发通行 Cookie
-    dict:delete(key)
-    dict:delete(FAIL_PREFIX .. tostring(ctx.ip or "unknown"))
-    local ip_key = tostring(ctx.ip or "unknown")
-    dict:delete(CC_COUNTER_PREFIX .. ip_key)
-    dict:delete(BEH_COUNTER_PREFIX .. ip_key)
-    dict:delete('ccw:' .. ip_key)
-    dict:delete('ccpw:' .. ip_key)
+    -- 验证通过：清理失败计数与短期行为状态，但保留挑战升级计数(chaln/behchaln)与 CC 频控窗口(ccw/ccpw)，
+    -- 防止攻击者通过“解低级 JS 挑战 -> 丢弃 Cookie -> 重置窗口与难度”循环绕过限流与自动升级。
+    dict:delete(FAIL_PREFIX .. ip_key)
     dict:delete("beh:" .. ip_key)
     dict:delete("behc:" .. ip_key)
     ctx.count:addChallengeCount("passed", chal.kind)

@@ -235,19 +235,20 @@ Waf.__index = Waf
 -- Constructor
 function Waf:new()
     local ipAddr = ip.getClientIP()
+    local ipKey = ip.normalizeIP(ipAddr) or ipAddr
     -- 0 表示不限制 header 数量，避免攻击者发 >100 个 header 时形成 WAF 盲区
     local headers = ngx.req.get_headers(0)
     local host = ngx.var.server_name or 'unknown' -- configured identity, not client Host
     local instance = {
         ip = ipAddr,
+        ip_key = ipKey,
         host = host,
         headers = headers,
         request_id = ngx.var.request_id,
-        key_block = "block:" .. ipAddr,
-        key_possibly = "possibly:" .. ipAddr,
-        key_attack = "attack:" .. ipAddr,
-        key_attack_count = "attackCount:" .. ipAddr,
-        key_cc = "cc:" .. ipAddr,
+        key_block = "block:" .. ipKey,
+        key_possibly = "possibly:" .. ipKey,
+        key_attack = "attack:" .. ipKey,
+        key_attack_count = "attackCount:" .. ipKey,
 
         possibly_timeout = tonumber(WAF_CONFIG["possibly_timeout"]) or 300,
         possibly_count = tonumber(WAF_CONFIG["possibly_count"]) or 10,
@@ -306,15 +307,20 @@ local STATIC_EXT = {
     xls = true, xlsx = true, ppt = true, pptx = true, txt = true, csv = true,
 }
 
--- 仅对浏览器页面导航请求做人机挑战，静态资源/接口请求保持原有 429 语义
+-- 静态资源扩展名判断
+function Waf:isStaticResource()
+    local uri = ngx.var.uri or ""
+    local ext = uri:match("%.([%w]+)$")
+    return ext ~= nil and STATIC_EXT[string.lower(ext)] == true
+end
+
+-- 仅对浏览器页面导航请求下发 HTML 人机挑战，静态资源/接口请求保持原有 429 语义
 function Waf:isNavigationRequest()
     -- 只挑战 GET：HEAD 没有响应体，POST 多为接口提交
     if ngx.req.get_method() ~= "GET" then
         return false
     end
-    local uri = ngx.var.uri or ""
-    local ext = uri:match("%.([%w]+)$")
-    if ext and STATIC_EXT[string.lower(ext)] then
+    if self:isStaticResource() then
         return false
     end
     local dest = behavior.header(self, "sec-fetch-dest")
@@ -325,12 +331,35 @@ function Waf:isNavigationRequest()
     return string.find(string.lower(accept), "text/html", 1, true) ~= nil
 end
 
--- 计算行为风险分（供 CC 触发后的分级处置与日志使用）
+-- 行为特征评估范围：覆盖浏览器页面导航以及无 Sec-Fetch-Dest 的通用 GET 脚本客户端
+-- （如 curl/python-requests 发送 Accept: */* 或 Go-http-client 省略 Accept），
+-- 排除静态资源、浏览器显式子资源/XHR 以及显式声明 JSON/XML 等结构化 Accept 的 API 客户端。
+function Waf:isBehaviorCandidate()
+    if ngx.req.get_method() ~= "GET" then
+        return false
+    end
+    if self:isStaticResource() then
+        return false
+    end
+    local dest = behavior.header(self, "sec-fetch-dest")
+    if dest then
+        return dest == "document" or dest == "iframe" or dest == "frame"
+    end
+    local accept = behavior.header(self, "accept")
+    if not accept or accept == "" then
+        return true
+    end
+    local lower = string.lower(accept)
+    return string.find(lower, "text/html", 1, true) ~= nil
+        or string.find(lower, "*/*", 1, true) ~= nil
+end
+
+-- 计算行为风险分（供行为判定与日志使用）
 function Waf:behaviorScore()
     if WAF_CONFIG["behavior_defence"] == "off" then
         return 0, {}
     end
-    return behavior.evaluate(self, self:isNavigationRequest())
+    return behavior.evaluate(self, self:isBehaviorCandidate())
 end
 
 -- 统一的拦截响应：按 status 返回（403=规则拦截，429=CC 限流）
@@ -562,14 +591,21 @@ function Waf:isCCAttack(passed)
     end
     local limit = tonumber(WAF_CONFIG["cc_limit"]) or 100
     local seconds = tonumber(WAF_CONFIG["cc_seconds"]) or 60
+    local ip_key = self.ip_key or self.ip
 
-    local key = 'ccw:' .. self.ip
+    local key = 'ccw:' .. ip_key
     if passed then
-        -- 已通过挑战的客户端使用独立的高水位计数，防止“解一次题后无限刷”
-        local factor = tonumber(WAF_CONFIG["cc_passed_factor"]) or 6
-        if factor < 1 then factor = 1 end
-        limit = limit * factor
-        key = 'ccpw:' .. self.ip
+        local method = ngx.req.get_method()
+        if method == "GET" or method == "HEAD" then
+            -- 已通过挑战的客户端读请求使用独立的高水位计数，防止“解一次题后无限刷”
+            local factor = tonumber(WAF_CONFIG["cc_passed_factor"]) or 6
+            if factor < 1 then factor = 1 end
+            limit = limit * factor
+            key = 'ccpw:' .. ip_key
+        else
+            -- POST/PUT/DELETE 等写/接口方法不享受通行 Cookie 倍数放大，仍按基础 cc_limit 限流
+            key = 'ccpm:' .. ip_key
+        end
     end
 
     -- 原子递增，避免高并发计数丢失
@@ -586,13 +622,12 @@ function Waf:isChallengeEnabled()
     return (WAF_CONFIG["cc_challenge"] or "auto") ~= "off"
 end
 
--- 行为特征风险分级：返回 "challenge"（进挑战）、"block"（直接拒绝）或 nil（放行）
--- 仅对浏览器导航请求评估，静态资源与接口请求继续沿用 CC 限流逻辑
+-- 行为特征风险分级：返回 "challenge"（进挑战/拦截）、"block"（直接拒绝）或 nil（放行）
 function Waf:behaviorVerdict()
     if WAF_CONFIG["behavior_defence"] == "off" then
         return nil, 0, {}
     end
-    if not self:isNavigationRequest() then
+    if not self:isBehaviorCandidate() then
         return nil, 0, {}
     end
 
@@ -603,7 +638,7 @@ function Waf:behaviorVerdict()
     end
 
     local sample = tonumber(WAF_CONFIG["behavior_sample"]) or 10
-    local key = "behc:" .. self.ip
+    local key = "behc:" .. (self.ip_key or self.ip)
     local seen = self.cache:cacheIncr(key, 1, tonumber(WAF_CONFIG["behavior_window"]) or 60) or 1
     if seen <= sample then
         return nil, 0, {}
@@ -630,8 +665,27 @@ function Waf:shouldLogThrottled(kind)
     if seconds <= 0 then
         return true
     end
-    local key = "wafthrottle:" .. kind .. ":" .. self.ip
+    local key = "wafthrottle:" .. kind .. ":" .. (self.ip_key or self.ip)
     return self.cache:cacheAdd(key, 1, seconds) == true
+end
+
+-- 持续 CC 违规自动封禁：每个 CC 时间窗口最多计 1 次违规，在 block_time 内达到 cc_block_count 次则临时封禁 IP
+function Waf:recordCCViolation()
+    local threshold = tonumber(WAF_CONFIG["cc_block_count"]) or 0
+    if threshold <= 0 or WAF_CONFIG["mode"] == "monitor" then
+        return
+    end
+    local seconds = math.max(1, tonumber(WAF_CONFIG["cc_seconds"]) or 60)
+    local ip_key = self.ip_key or self.ip
+    if self.cache:cacheAdd("ccwin:" .. ip_key, 1, seconds) ~= true then
+        return
+    end
+    local violations = self.cache:cacheIncr("ccvio:" .. ip_key, 1, self.block_time) or 1
+    if violations >= threshold then
+        self.cache:cacheDel("ccvio:" .. ip_key)
+        local attackCount = tonumber(self.cache:cacheGet(self.key_attack_count) or 0)
+        self:blockIp(attackCount + 1)
+    end
 end
 
 function Waf:handleCC(reason, detail)
@@ -654,6 +708,7 @@ function Waf:handleCC(reason, detail)
         self:recordRequest("CC Attack", "")
         self.count:addAttackCount("cc", self.ip, self.host, ngx.var.request_uri)
     end
+    self:recordCCViolation()
     self:retStatus(429, "CC Attack")
 end
 
@@ -936,13 +991,14 @@ function Waf:process()
             return
         end
     elseif passed and self:isCCAttack(true) then
-        -- 已通过挑战但仍超出放大后的阈值，说明是持续刷量，直接 429
+        -- 已通过挑战但仍超出限流阈值，说明是持续刷量，直接 429（累计多窗后可触发临时封禁）
         if self:shouldLogThrottled("cc_block") then
             ngx.log(ngx.WARN, "CC flood after challenge: ", self.ip)
             self:recordRequest("CC Attack", "")
             self.count:addAttackCount("cc", self.ip, self.host, ngx.var.request_uri)
         end
         if not is_monitor then
+            self:recordCCViolation()
             self:retStatus(429, "CC Attack")
             return
         end
@@ -966,20 +1022,25 @@ function Waf:process()
             self:ret403("Abnormal access behavior detected")
             return
         elseif verdict == "challenge" then
-            local issued = challenge.issue(self, {
-                reason = 'behavior', orig = ngx.var.request_uri,
-                on_issue = function(created)
-                    self.count:addReqDenyCount()
-                    if created and self:shouldLogThrottled('behavior_challenge') then
-                        self:recordRequest('Behavior Challenge', '')
-                        self.count:addAttackCount('Behavior Challenge', self.ip, self.host, ngx.var.request_uri)
-                    end
-                end,
-            })
+            local issued = false
+            -- 仅对浏览器导航请求下发 HTML 挑战页；非导航脚本客户端（如 curl/python/go）直接 403 阻断
+            if self:isNavigationRequest() then
+                issued = challenge.issue(self, {
+                    reason = 'behavior', orig = ngx.var.request_uri,
+                    on_issue = function(created)
+                        self.count:addReqDenyCount()
+                        if created and self:shouldLogThrottled('behavior_challenge') then
+                            self:recordRequest('Behavior Challenge', '')
+                            self.count:addAttackCount('Behavior Challenge', self.ip, self.host, ngx.var.request_uri)
+                        end
+                    end,
+                })
+            end
             if not issued then
-                -- 挑战关闭或下发失败：按可疑行为降级处置，避免放行
+                -- 非导航客户端或挑战下发失败：按可疑行为降级处置，避免放行
                 if self:shouldLogThrottled("behavior_block") then
-                    ngx.log(ngx.WARN, "Behavior blocked (challenge unavailable): ", self.ip, " score=", score)
+                    ngx.log(ngx.WARN, "Behavior blocked (non-nav or challenge unavailable): ", self.ip,
+                        " score=", score, " reasons=", table.concat(reasons, ","))
                     self:recordRequest("Behavior Detection", "")
                     self.count:addAttackCount("Behavior Detection", self.ip, self.host, ngx.var.request_uri)
                 end

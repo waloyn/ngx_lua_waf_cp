@@ -69,9 +69,10 @@ local function validate_config_table(config)
         return false, 'Invalid WAF mode'
     end
     local limits = {
-        cc_limit={1,100000}, cc_seconds={1,3600}, decode_max_count={1,32},
+        cc_limit={1,100000}, cc_seconds={1,3600}, cc_block_count={0,10000}, decode_max_count={1,32},
         body_max_size={1,16777216}, scan_max_size={1,16777216}, file_scan_max_size={1,16777216},
         log_max_hosts={1,256}, log_message_limit={1024,65536}, log_body_limit={0,32768},
+        attack_log_interval={0,86400},
         max_dynamic_keys={16,65536},
         possibly_timeout={1,86400}, possibly_count={1,100},
         block_time={1,86400}, block_count={1,10000}, block_timeout={1,604800},

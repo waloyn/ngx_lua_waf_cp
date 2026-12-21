@@ -16,9 +16,11 @@ local ngxmatch = ngx and ngx.re and ngx.re.match
 local geo = nil
 local geo_init_tried = false
 
--- 受信 CDN 节点 IP/CIDR 解析缓存，避免每次请求重复解析配置字符串
+-- 受信 CDN / 反向代理节点 IP/CIDR 解析缓存，避免每次请求重复解析配置字符串
 local cached_cdn_ips_str = nil
 local cached_cdn_ips_parsed = nil
+local cached_proxy_ips_str = nil
+local cached_proxy_ips_parsed = nil
 
 -- 主流公网 CDN 专属真实 IP 头部清单（按权威性与优先级排序）
 -- 阿里 ESA 边缘节点会将真实客户端 IP 写入 Ali-CDN-Real-IP，客户端无法伪造
@@ -316,6 +318,18 @@ function _M.isIpInList(ip, parsedList)
     return false
 end
 
+-- 获取已缓存解析的受信反向代理 IP/CIDR 列表
+local function getParsedProxyList(proxy_ips_str)
+    if type(proxy_ips_str) ~= "string" or proxy_ips_str == "" then
+        return nil
+    end
+    if cached_proxy_ips_str ~= proxy_ips_str then
+        cached_proxy_ips_parsed = _M.parseIpList(proxy_ips_str)
+        cached_proxy_ips_str = proxy_ips_str
+    end
+    return cached_proxy_ips_parsed
+end
+
 -- 检查 IP 是否属于配置的受信任 CDN 节点 IP/CIDR 范围（带缓存）
 function _M.isIpInConfiguredCdn(ip, cdn_ips_str)
     if not ip or not cdn_ips_str or cdn_ips_str == "" then
@@ -351,7 +365,7 @@ function _M.getClientIP(headers)
         local real_ip = type(value) == 'string' and _M.cleanAndValidateIP(value) or nil
         return real_ip or remote_addr
     end
-    local proxy_list = trust_proxy and _M.parseIpList(WAF_CONFIG.proxy_ips) or nil
+    local proxy_list = trust_proxy and getParsedProxyList(WAF_CONFIG.proxy_ips) or nil
     if not _M.isIpInList(remote_addr, proxy_list) then return remote_addr end
     local raw = getHeaderValue('x-forwarded-for', req_headers)
     if raw == nil then

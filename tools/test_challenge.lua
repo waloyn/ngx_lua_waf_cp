@@ -312,11 +312,12 @@ test("5 秒跳转页包含倒计时与自动提交", function()
     assert(html:find("name=\"answer\" value=\"wait\"", 1, true), "missing wait token")
 end)
 
-test("滑块挑战页包含轨迹与缺口", function()
+test("滑块挑战页使用 SVG 轨道且不泄露百分比答案", function()
     local html = issue("slider")
     assert(html:find("拖动滑块", 1, true), "missing slider tip")
     assert(html:find("class=\"thumb\"", 1, true), "missing thumb")
-    assert(html:find("class=\"gap\"", 1, true), "missing gap")
+    assert(html:find("<svg", 1, true), "missing slider svg")
+    assert(not html:find("left:calc(", 1, true), "slider target percent leaked in html")
 end)
 
 test("验证码挑战页包含 SVG 点阵", function()
@@ -474,6 +475,121 @@ test("验证失败达到上限后封禁 IP", function()
         do_verify(id, "ZZZZ")
     end
     assert(dict_store["block:203.0.113.9"] ~= nil, "ip not blocked after max failures")
+end)
+
+test("滑块挑战校验拖动耗时、轨迹与拒绝纯数字伪造", function()
+    reset()
+    ngx_stub.req._headers = browser_headers()
+    local base_now = os.time() + 0.5
+    ngx_stub.now = function() return base_now end
+    local ctx = ctx_new()
+    local ok, err = pcall(function()
+        challenge.issue(ctx, { type = "slider", orig = "/index.html" })
+    end)
+    if not ok and not (type(err) == "table" and err.__exit) then error(err) end
+    local id = get_challenge_id()
+    assert(id, "no challenge id")
+    local target = dict_store["chal:" .. id]:match("^slider|[^|]*|[^|]*|([^|]*)|")
+    assert(target, "missing slider target")
+
+    -- 纯数字答案被拒绝且消费该挑战 ID
+    ngx_stub.now = function() return base_now + 1.0 end
+    response.body = nil
+    local r_plain = do_verify(id, target)
+    assert(r_plain.exited == 403, "plain numeric slider answer must fail")
+    assert(dict_store["chal:" .. id] == nil, "failed challenge id must be deleted immediately")
+
+    -- 过快拖动/无轨迹点数被拒绝
+    local id2 = get_challenge_id()
+    assert(id2 and id2 ~= id, "expected reissued slider challenge")
+    local target2 = dict_store["chal:" .. id2]:match("^slider|[^|]*|[^|]*|([^|]*)|")
+    response.body = nil
+    local r_fast = do_verify(id2, target2 .. ":50:1:5")
+    assert(r_fast.exited == 403, "too-fast slider answer must fail")
+    assert(dict_store["chal:" .. id2] == nil, "second failed challenge id must be deleted")
+
+    -- 正常轨迹与耗时通过校验
+    reset()
+    ngx_stub.req._headers = browser_headers()
+    ngx_stub.now = function() return base_now end
+    ok, err = pcall(function()
+        challenge.issue(ctx_new(), { type = "slider", orig = "/index.html" })
+    end)
+    if not ok and not (type(err) == "table" and err.__exit) then error(err) end
+    local id3 = get_challenge_id()
+    local target3 = dict_store["chal:" .. id3]:match("^slider|[^|]*|[^|]*|([^|]*)|")
+    ngx_stub.now = function() return base_now + 1.0 end
+    response.body = nil
+    local r_ok = do_verify(id3, target3 .. ":420:12:140")
+    assert(r_ok.redirect and r_ok.redirect.code == 303, "valid slider trajectory should pass")
+end)
+
+test("挑战通过后保留 CC 窗口与升级计数，防止循环重置绕过", function()
+    reset()
+    ngx_stub.req._headers = browser_headers()
+    dict_store["ccw:203.0.113.9"] = 105
+    dict_store["ccpw:203.0.113.9"] = 601
+    local base_now = os.time() + 0.5
+    ngx_stub.now = function() return base_now end
+    local ok, err = pcall(function()
+        challenge.issue(ctx_new(), { reason = "cc", orig = "/index.html" })
+    end)
+    if not ok and not (type(err) == "table" and err.__exit) then error(err) end
+    -- 首次下发为 js，升级计数变为 1
+    assert(response.body:find("charCodeAt", 1, true), "first auto challenge must be js")
+    assert(dict_store["chaln:203.0.113.9"] == 1, "expected chaln=1")
+
+    -- 解出 js 挑战
+    local id = get_challenge_id()
+    local prefix, difficulty = dict_store["chal:" .. id]:match("^js|[^|]*|[^|]*|([^|]*)|([^|]*)|")
+    local bit = require "bit"
+    local n = 0
+    while true do
+        local h, s = 0, prefix .. tostring(n)
+        for i = 1, #s do h = bit.tobit(h * 65599 + s:byte(i)) end
+        if h < 0 then h = h + 4294967296 end
+        local hex, z = bit.tohex(h), 0
+        for i = 1, #hex do if hex:sub(i, i) == "0" then z = z + 1 else break end end
+        if z >= tonumber(difficulty) then break end
+        n = n + 1
+    end
+    response.body = nil
+    local r = do_verify(id, n)
+    assert(r.redirect and r.redirect.code == 303, "js verify should pass")
+
+    -- 关键断言：ccw/ccpw/chaln 不得被清零
+    assert(dict_store["ccw:203.0.113.9"] == 105, "ccw must not be cleared on pass")
+    assert(dict_store["ccpw:203.0.113.9"] == 601, "ccpw must not be cleared on pass")
+    assert(dict_store["chaln:203.0.113.9"] == 1, "chaln must not be cleared on pass")
+
+    -- 若丢弃 Cookie 再次触发 CC，必须升级到下一级 redirect 而非停留在 js
+    reset_response()
+    ngx_stub.req._headers = browser_headers()
+    ok, err = pcall(function()
+        challenge.issue(ctx_new(), { reason = "cc", orig = "/index.html" })
+    end)
+    if not ok and not (type(err) == "table" and err.__exit) then error(err) end
+    assert(response.body:find("秒后自动继续", 1, true), "second trigger must escalate to redirect")
+    assert(dict_store["chaln:203.0.113.9"] == 2, "expected chaln=2")
+end)
+
+test("行为挑战失败重发保留原始 reason 且不污染 CC 升级计数", function()
+    reset()
+    ngx_stub.req._headers = browser_headers()
+    local ok, err = pcall(function()
+        challenge.issue(ctx_new(), { type = "captcha", reason = "behavior", orig = "/index.html" })
+    end)
+    if not ok and not (type(err) == "table" and err.__exit) then error(err) end
+    assert(dict_store["behchaln:203.0.113.9"] == 1, "expected behchaln=1")
+    assert(dict_store["chaln:203.0.113.9"] == nil, "cc chaln should remain nil")
+    local id = get_challenge_id()
+    response.body = nil
+    do_verify(id, "ZZZZ")
+    assert(dict_store["chal:" .. id] == nil, "old challenge must be consumed on failure")
+    assert(dict_store["chaln:203.0.113.9"] == nil, "behavior retry must not increment cc chaln")
+    assert(dict_store["behchaln:203.0.113.9"] == 1, "retry must not double-bump behchaln")
+    local id2 = get_challenge_id()
+    assert(id2 and id2 ~= id and dict_store["chal:" .. id2]:find("|behavior|", 1, true), "reissued challenge must retain behavior reason")
 end)
 
 say(string.format("\n%d tests, %d failed", total, failed))
