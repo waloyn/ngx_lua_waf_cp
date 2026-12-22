@@ -9,7 +9,7 @@
     <title>WAF 管理控制台</title>
     <!-- 本地引入 Tailwind CSS 3 独立运行时 -->
     <script src="static/js/tailwind.min.js"></script>
-    <link rel="stylesheet" href="static/css/styles.css?v=20261218_01">
+    <link rel="stylesheet" href="static/css/styles.css?v=20261222_01">
     <script src="static/js/vue.global.prod.js"></script>
     <script src="static/js/chart.min.js"></script>
 </head>
@@ -1613,6 +1613,8 @@
                     v-for="item in toasts"
                     :key="item.id"
                     :class="['toast', item.type]"
+                    @mouseenter="pauseToast(item.id)"
+                    @mouseleave="resumeToast(item.id)"
                 >
                     <span class="inline-block w-2 h-2 rounded-full flex-shrink-0 mt-1.5" :class="{
                         'bg-emerald-500': item.type === 'success',
@@ -1625,7 +1627,7 @@
                         type="button"
                         @click="dismissToast(item.id)"
                         aria-label="关闭通知"
-                        class="text-slate-400 hover:text-slate-600 p-0.5 rounded transition flex-shrink-0"
+                        class="text-slate-500 hover:text-slate-800 p-0.5 rounded transition flex-shrink-0"
                     >
                         <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/>
@@ -1636,13 +1638,13 @@
         </div>
 
         <!-- 现代化全局加载中指示器 -->
-        <div class="global-loading" :class="{ show: isLoading }">
+        <div class="global-loading" :class="{ show: showGlobalLoading }">
             <div class="spinner"></div>
             <span class="text-xs font-medium text-slate-700">正在处理请求...</span>
         </div>
     </div>
 
     <!-- 主逻辑控制器 -->
-    <script src="static/js/app.js?v=20261218_01"></script>
+    <script src="static/js/app.js?v=20261222_01"></script>
 </body>
 </html>

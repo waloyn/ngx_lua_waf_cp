@@ -91,7 +91,7 @@ body {
     transform: translateX(16px);
 }
 
-/* 扁平化 Toast 通知系统（支持队列多条堆叠） */
+/* 扁平化 Toast 通知系统（支持队列多条堆叠、悬停暂停） */
 .toast-container {
     position: fixed;
     top: 20px;
@@ -109,17 +109,17 @@ body {
     display: flex;
     align-items: flex-start;
     gap: 10px;
-    min-width: 280px;
-    max-width: 420px;
-    padding: 12px 14px;
+    min-width: 300px;
+    max-width: 440px;
+    padding: 13px 16px;
     background: #ffffff;
     border-radius: 10px;
-    border: 1px solid #e2e8f0;
-    box-shadow: 0 10px 15px -3px rgba(15, 23, 42, 0.08), 0 4px 6px -4px rgba(15, 23, 42, 0.05);
+    border: 1px solid #cbd5e1;
+    box-shadow: 0 14px 28px -6px rgba(15, 23, 42, 0.16), 0 6px 12px -4px rgba(15, 23, 42, 0.08);
     font-size: 13px;
-    line-height: 1.45;
+    line-height: 1.5;
     font-weight: 500;
-    color: #1e293b;
+    color: #0f172a;
     word-break: break-word;
     transition: transform 0.22s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.22s ease;
 }
@@ -136,19 +136,31 @@ body {
 }
 
 .toast.success {
-    border-left: 3px solid #10b981;
+    background: #ecfdf5;
+    border-color: #a7f3d0;
+    border-left: 4px solid #10b981;
+    color: #065f46;
 }
 
 .toast.error {
-    border-left: 3px solid #ef4444;
+    background: #fff1f2;
+    border-color: #fecdd3;
+    border-left: 4px solid #ef4444;
+    color: #9f1239;
 }
 
 .toast.warning {
-    border-left: 3px solid #f59e0b;
+    background: #fffbeb;
+    border-color: #fde68a;
+    border-left: 4px solid #f59e0b;
+    color: #92400e;
 }
 
 .toast.info {
-    border-left: 3px solid #6366f1;
+    background: #eef2ff;
+    border-color: #c7d2fe;
+    border-left: 4px solid #6366f1;
+    color: #3730a3;
 }
 
 /* 登录页柔和安全网格背景 */

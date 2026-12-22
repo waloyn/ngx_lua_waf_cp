@@ -11,26 +11,60 @@ createApp({
             isCheckingAuth: true,
             toasts: [],
             toastSeq: 0,
-            toastTimers: {}
+            toastTimers: {},
+            toastMeta: {}
         };
     },
     methods: {
-        showToast(message, type = 'info', duration = 3500) {
+        getDefaultToastDuration(type) {
+            switch (type) {
+                case 'error': return 7000;
+                case 'warning': return 6000;
+                case 'success': return 5000;
+                default: return 4500;
+            }
+        },
+        showToast(message, type = 'info', duration) {
             const id = ++this.toastSeq;
+            const ms = typeof duration === 'number' ? duration : this.getDefaultToastDuration(type);
             this.toasts.push({ id, message: String(message || ''), type });
             if (this.toasts.length > 4) {
                 const oldest = this.toasts[0];
                 if (oldest) this.dismissToast(oldest.id);
             }
+            if (ms > 0) {
+                this.toastMeta[id] = { remaining: ms, startedAt: Date.now(), paused: false };
+                this.toastTimers[id] = setTimeout(() => {
+                    this.dismissToast(id);
+                }, ms);
+            }
+        },
+        pauseToast(id) {
+            const meta = this.toastMeta[id];
+            if (!meta || meta.paused) return;
+            meta.paused = true;
+            if (this.toastTimers[id]) {
+                clearTimeout(this.toastTimers[id]);
+                delete this.toastTimers[id];
+            }
+            const elapsed = Date.now() - meta.startedAt;
+            meta.remaining = Math.max(1500, meta.remaining - elapsed);
+        },
+        resumeToast(id) {
+            const meta = this.toastMeta[id];
+            if (!meta || !meta.paused) return;
+            meta.paused = false;
+            meta.startedAt = Date.now();
             this.toastTimers[id] = setTimeout(() => {
                 this.dismissToast(id);
-            }, duration);
+            }, meta.remaining);
         },
         dismissToast(id) {
             if (this.toastTimers[id]) {
                 clearTimeout(this.toastTimers[id]);
                 delete this.toastTimers[id];
             }
+            delete this.toastMeta[id];
             const idx = this.toasts.findIndex(t => t.id === id);
             if (idx !== -1) {
                 this.toasts.splice(idx, 1);

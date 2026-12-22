@@ -72,6 +72,8 @@ createApp({
             currentPage: initialPage,
             isSidebarOpen: false,
             pendingRequests: 0,
+            showGlobalLoading: false,
+            loadingDelayTimer: null,
             apiHealthy: true,
             adminUsername: storedUser,
             hasPendingReload: sessionStorage.getItem(PENDING_RELOAD_KEY) === 'true',
@@ -80,6 +82,7 @@ createApp({
             toasts: [],
             toastSeq: 0,
             toastTimers: {},
+            toastMeta: {},
 
             // Detail modal
             modal: {
@@ -421,25 +424,79 @@ createApp({
         },
 
         // --- Toast Notification Queue ---
-        showToast(message, type = 'info', duration = 3500) {
+        getDefaultToastDuration(type) {
+            switch (type) {
+                case 'error': return 7000;
+                case 'warning': return 6000;
+                case 'success': return 5000;
+                default: return 4500;
+            }
+        },
+        showToast(message, type = 'info', duration) {
             const id = ++this.toastSeq;
+            const ms = typeof duration === 'number' ? duration : this.getDefaultToastDuration(type);
             this.toasts.push({ id, message: String(message || ''), type });
             if (this.toasts.length > 5) {
                 const oldest = this.toasts[0];
                 if (oldest) this.dismissToast(oldest.id);
             }
+            if (ms > 0) {
+                this.toastMeta[id] = { remaining: ms, startedAt: Date.now(), paused: false };
+                this.toastTimers[id] = setTimeout(() => {
+                    this.dismissToast(id);
+                }, ms);
+            }
+        },
+        pauseToast(id) {
+            const meta = this.toastMeta[id];
+            if (!meta || meta.paused) return;
+            meta.paused = true;
+            if (this.toastTimers[id]) {
+                clearTimeout(this.toastTimers[id]);
+                delete this.toastTimers[id];
+            }
+            const elapsed = Date.now() - meta.startedAt;
+            meta.remaining = Math.max(1500, meta.remaining - elapsed);
+        },
+        resumeToast(id) {
+            const meta = this.toastMeta[id];
+            if (!meta || !meta.paused) return;
+            meta.paused = false;
+            meta.startedAt = Date.now();
             this.toastTimers[id] = setTimeout(() => {
                 this.dismissToast(id);
-            }, duration);
+            }, meta.remaining);
         },
         dismissToast(id) {
             if (this.toastTimers[id]) {
                 clearTimeout(this.toastTimers[id]);
                 delete this.toastTimers[id];
             }
+            delete this.toastMeta[id];
             const idx = this.toasts.findIndex(t => t.id === id);
             if (idx !== -1) {
                 this.toasts.splice(idx, 1);
+            }
+        },
+        startLoadingIndicator() {
+            this.pendingRequests++;
+            if (!this.showGlobalLoading && !this.loadingDelayTimer) {
+                this.loadingDelayTimer = setTimeout(() => {
+                    this.loadingDelayTimer = null;
+                    if (this.pendingRequests > 0) {
+                        this.showGlobalLoading = true;
+                    }
+                }, 200);
+            }
+        },
+        stopLoadingIndicator() {
+            this.pendingRequests = Math.max(0, this.pendingRequests - 1);
+            if (this.pendingRequests === 0) {
+                if (this.loadingDelayTimer) {
+                    clearTimeout(this.loadingDelayTimer);
+                    this.loadingDelayTimer = null;
+                }
+                this.showGlobalLoading = false;
             }
         },
 
@@ -474,7 +531,7 @@ createApp({
         // --- Unified API Client ---
         async apiRequest(url, options = {}, silent = false) {
             try {
-                if (!silent) this.pendingRequests++;
+                if (!silent) this.startLoadingIndicator();
                 const headers = {
                     'Content-Type': 'application/json',
                     ...options.headers
@@ -518,7 +575,7 @@ createApp({
                 if (!silent) this.showToast(error.message || '网络请求异常', 'error');
                 throw error;
             } finally {
-                if (!silent) this.pendingRequests = Math.max(0, this.pendingRequests - 1);
+                if (!silent) this.stopLoadingIndicator();
             }
         },
 
@@ -1409,10 +1466,11 @@ createApp({
             if (this.togglingRules[file]) return;
             this.togglingRules[file] = true;
             try {
-                await this.apiRequest(`/api/rules/${file}`, {
+                const result = await this.apiRequest(`/api/rules/${file}`, {
                     method: 'PUT',
                     body: JSON.stringify({ enabled })
                 });
+                if (result === null) return;
                 this.setPendingReload(true);
                 this.showToast(`规则已${enabled ? '启用' : '禁用'}，请点击顶部横幅重载配置生效`, 'success');
             } catch (error) {
@@ -1439,6 +1497,7 @@ createApp({
             this.reloadingConfig = true;
             try {
                 const result = await this.apiRequest('/api/reload-config', { method: 'POST' });
+                if (result === null) return;
                 this.setPendingReload(false);
                 this.showToast((result && result.message) || 'WAF 配置已成功重载生效', 'success');
             } catch (error) {
@@ -1541,10 +1600,11 @@ createApp({
             if (this.savingFiles[file]) return;
             this.savingFiles[file] = true;
             try {
-                await this.apiRequest('/api/save-file', {
+                const result = await this.apiRequest('/api/save-file', {
                     method: 'POST',
                     body: JSON.stringify({ file, content })
                 });
+                if (result === null) return;
                 const hotReloadFiles = ['blackIp', 'whiteIp', 'whitehost'];
                 if (hotReloadFiles.includes(file)) {
                     this.savedListContents[file] = content;
@@ -1661,6 +1721,7 @@ createApp({
     beforeUnmount() {
         if (this.refreshTimer) clearInterval(this.refreshTimer);
         if (this.modalCopyTimer) clearTimeout(this.modalCopyTimer);
+        if (this.loadingDelayTimer) clearTimeout(this.loadingDelayTimer);
         Object.values(this.toastTimers).forEach(t => clearTimeout(t));
         Object.keys(this.chartInstances).forEach(k => this.destroyChart(k));
         window.removeEventListener('resize', this.resizeCharts);
