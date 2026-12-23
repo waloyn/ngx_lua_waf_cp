@@ -354,10 +354,10 @@ function Waf:isBehaviorCandidate()
         or string.find(lower, "*/*", 1, true) ~= nil
 end
 
--- 计算行为风险分（供行为判定与日志使用）
+-- 计算行为风险分（供行为判定与日志使用）；official 表示已通过官方宿主头部完整性校验
 function Waf:behaviorScore()
     if WAF_CONFIG["behavior_defence"] == "off" then
-        return 0, {}
+        return 0, {}, false
     end
     return behavior.evaluate(self, self:isBehaviorCandidate())
 end
@@ -627,7 +627,13 @@ function Waf:behaviorVerdict()
     if WAF_CONFIG["behavior_defence"] == "off" then
         return nil, 0, {}
     end
+    local declared = behavior.isOfficialHostUA(self)
     if not self:isBehaviorCandidate() then
+        -- 声明为微信/企微/支付宝宿主却走结构化 API Accept：只有通过头部完整性校验的真实宿主放行，
+        -- 伪造 UA 不能借“非候选请求”绕过行为判定
+        if declared and not behavior.isOfficialClient(self) then
+            return "challenge", 0, { "official-ua-mismatch" }
+        end
         return nil, 0, {}
     end
 
@@ -644,8 +650,18 @@ function Waf:behaviorVerdict()
         return nil, 0, {}
     end
 
-    local score, reasons = self:behaviorScore()
+    local score, reasons, official = self:behaviorScore()
+    if official then
+        return nil, score, reasons
+    end
     local challenge_score = tonumber(WAF_CONFIG["behavior_challenge_score"]) or 6
+    -- 命中官方宿主 UA 但未通过头部完整性校验：至少进入挑战，不能因剩余特征分低而放行
+    if declared then
+        local attempt_score = tonumber(WAF_CONFIG["behavior_official_attempt_score"]) or 1
+        if challenge_score > attempt_score then
+            challenge_score = attempt_score
+        end
+    end
 
     if block_score > 0 and score >= block_score then
         return "block", score, reasons

@@ -65,6 +65,34 @@ local function is_chromium_ua(lower_ua)
         or string.find(lower_ua, "edg/", 1, true) ~= nil
 end
 
+-- 微信/企微宿主标识仅作为“候选”筛选；真正的豁免在 evaluate 中按头部组合校验，
+-- 单个关键字或 UA 字符串都不足以通过。
+local WECHAT_HOST_TOKENS = { "micromessenger/", "wxwork/", "miniprogramenv/" }
+local WECHAT_REFERER_HOSTS = { "servicewechat.com", "mp.weixin.qq.com" }
+local ALIPAY_UA_TOKEN = "alipayclient/"
+local ALIPAY_REFERER_HOSTS = { "alipay.com" }
+
+local function has_token(lower_s, tokens)
+    for i = 1, #tokens do
+        if string.find(lower_s, tokens[i], 1, true) then return true end
+    end
+    return false
+end
+
+-- Referer 必须锚定在官方宿主域：取出完整 host 后做相等或 .suffix 比对，避免 servicewechat.com.evil
+local function referer_allows(referer, hosts)
+    local rest = string.lower(referer):match("^https://([^/?#]+)")
+    if not rest then return false end
+    local host = rest:match("^([^:]+)") or rest
+    for i = 1, #hosts do
+        local allowed = hosts[i]
+        if host == allowed or #host > #allowed and host:sub(-#allowed - 1) == "." .. allowed then
+            return true
+        end
+    end
+    return false
+end
+
 -- 读取并更新请求间隔状态，返回评分增量与原因
 local function evaluate_timing(ctx, score, reasons)
     local shared = ngx and ngx.shared and ngx.shared[DICT_NAME]
@@ -120,16 +148,59 @@ local function evaluate_timing(ctx, score, reasons)
     return score
 end
 
+-- 官方小程序宿主（微信/企微/支付宝）头部完整性校验。
+-- UA 关键字只是候选条件，任一必需头部缺失即不豁免，防止伪造 UA 字符串绕过头部完整性评分。
+local function official_client(ctx, lower_ua)
+    local referer = header(ctx, "referer")
+    local accept = header(ctx, "accept")
+    local accept_lang = header(ctx, "accept-language")
+    local is_alipay = string.find(lower_ua, ALIPAY_UA_TOKEN, 1, true) ~= nil
+    if not referer or not referer_allows(referer, is_alipay and ALIPAY_REFERER_HOSTS or WECHAT_REFERER_HOSTS) then
+        return false
+    end
+    -- 小程序请求不携带 Fetch Metadata；若伪造者带上了 sec-fetch-*，说明不是原生宿主客户端
+    if header(ctx, "sec-fetch-mode") or header(ctx, "sec-fetch-dest") or header(ctx, "sec-fetch-site") then
+        return false
+    end
+    if is_alipay then
+        return accept ~= nil and accept ~= "" and accept_lang ~= nil and accept_lang ~= ""
+            and not has_token(lower_ua, WECHAT_HOST_TOKENS)
+    end
+    return has_token(lower_ua, WECHAT_HOST_TOKENS)
+        and accept ~= nil and accept ~= "" and accept_lang ~= nil and accept_lang ~= ""
+        and header(ctx, "appid") ~= nil and header(ctx, "accept-encoding") ~= nil
+end
+
+-- 是否声明为官方小程序宿主 UA（仅候选判定，不代表已通过头部完整性校验）
+function _M.isOfficialHostUA(ctx)
+    local lower_ua = string.lower(header(ctx, "user-agent") or "")
+    return has_token(lower_ua, WECHAT_HOST_TOKENS) or string.find(lower_ua, ALIPAY_UA_TOKEN, 1, true) ~= nil
+end
+
+-- 是否通过官方宿主头部完整性校验（宣称宿主身份 + 完整协商头 + 官方 Referer 锚定）
+function _M.isOfficialClient(ctx)
+    local lower_ua = string.lower(header(ctx, "user-agent") or "")
+    if not (has_token(lower_ua, WECHAT_HOST_TOKENS) or string.find(lower_ua, ALIPAY_UA_TOKEN, 1, true)) then
+        return false
+    end
+    return official_client(ctx, lower_ua)
+end
+
 -- 计算请求风险分
 -- @param ctx Waf 实例（需包含 ip / headers）
 -- @param is_navigation 是否为浏览器页面导航请求
--- @return score, reasons
+-- @return score, reasons, official（official 表示已通过官方宿主头部完整性校验）
 function _M.evaluate(ctx, is_navigation)
     local score = 0
     local reasons = {}
 
     local ua = header(ctx, "user-agent") or ""
     local lower_ua = string.lower(ua)
+
+    -- 官方小程序宿主通过头部完整性校验后豁免行为评分（仍受规则检测、CC 限流约束）
+    if official_client(ctx, lower_ua) then
+        return 0, reasons, true
+    end
 
     -- 1. UA 特征
     if ua == "" then
