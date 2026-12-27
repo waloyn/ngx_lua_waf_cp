@@ -121,6 +121,26 @@ package.preload['resty.random']=function()return {bytes=function(n,strong) asser
 reset()
 require('localFile').ensureDirExists=function()return true end
 ''')
+MINI_PROGRAM_REQUEST = r'''
+local W=require'waf'
+local function mini_request()
+    WAF_CONFIG.statistics='on';WAF_CONFIG.behavior_defence='on';WAF_CONFIG.cc_challenge='auto'
+    WAF_CONFIG.behavior_sample=0;WAF_CONFIG.behavior_challenge_score=9
+    WAF_CONFIG.behavior_official_attempt_score=9
+    ngx.var.remote_addr='125.125.100.120';ngx.var.host='pos.etggc.com'
+    ngx.var.request_method=method;ngx.var.server_protocol='HTTP/1.1'
+    ngx.var.uri='/saleAideServerNew/api/busOppotunities/ValidActivityList'
+    ngx.var.args='pageNum=1&pageSize=6&order=1'
+    ngx.var.request_uri=ngx.var.uri..'?'..ngx.var.args
+    headers={
+        referer='https://servicewechat.com/wx12cf10d21ff3c506/1/page-frame.html',
+        connection='keep-alive',['content-type']='application/json',charset='utf-8',
+        ['user-agent']='Mozilla/5.0 (Linux; Android 11; FIO-BD00 Build/PTACFIO-BD00; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/146.0.7680.178 Mobile Safari/537.36 XWEB/1460265 MMWEBSDK/20250205 MMWEBID/2961 wxwork/5.0.16.87754 MicroMessenger/8.0.28.48(0x28001c30) MiniProgramEnv/android Luggage/3.2.1.c3e3571c NetType/WIFI Language/zh_CN ABI/arm64',
+        host='pos.etggc.com',['accept-encoding']='gzip,compress,br,deflate',appid='wx12cf10d21ff3c506',
+    }
+    return W:new()
+end
+'''
 passed=0
 failed=[]
 def test(name, code):
@@ -139,15 +159,236 @@ L.globals().TEST_HASH=hash_value
 test('P0 valid hash login, CSRF, logout and memory failure',"WAF_CONFIG.admin_password_hash=TEST_HASH;local a=require'auth';local id,csrf=a.authenticate('admin','a-secure-test-password');assert(id and #id==64);ngx.var.cookie_session_id=id;assert(a.validateSession());headers['x-csrf-token']=csrf;assert(a.validateCsrf());headers['x-csrf-token']='bad';assert(not a.validateCsrf());a.logout(id);assert(not a.validateSession());ngx.shared.sessions.fail=true;assert(a.authenticate('admin','a-secure-test-password')==nil)")
 test('P0 login failure cannot read protected config',"local r=require'router';method='POST';body='{\"username\":\"admin\",\"password\":\"wrong\"}';ngx.var.uri='/api/login';pcall(r.handle);assert(encoded.code==401);ngx.var.cookie_session_id='login_fail:'..ngx.var.remote_addr;method='GET';ngx.var.uri='/api/read-file';query={file='waf.conf'};pcall(r.handle);assert(encoded.code==401)")
 test('P1 low-rate CC never accumulates across windows',"local w=require'waf':new();for i=1,600 do clock=1000+i;assert(not w:isCCAttack(false)) end")
-test('P1 burst CC expires at window boundary',"local w=require'waf':new();for i=1,100 do assert(not w:isCCAttack(false)) end;assert(w:isCCAttack(false));clock=1030;assert(not w:isCCAttack(false));ngx.shared.nova_waf.fail=true;assert(w:isCCAttack(false))")
+test('P1 burst CC expires at window boundary',"local w=require'waf':new();for i=1,100 do assert(not w:isCCAttack(false)) end;assert(w:isCCAttack(false));clock=1030;assert(not w:isCCAttack(false))")
+test('P1 CC 计数失败时继续规则检测且不累计违规',r'''
+local W=require'waf'
+local messages={}
+local oldlog=ngx.log
+ngx.log=function(level,...) if level==ngx.WARN then messages[#messages+1]=table.concat({...}) end end
+local w=W:new()
+local checked=false
+w.attack=function() checked=true end
+w.isBigRequest=function() return false end
+w.recordCCViolation=function() error('计数失败不应累计违规') end
+ngx.var.uri='/api/items'
+ngx.var.request_uri='/api/items?private=hidden'
+ngx.shared.nova_waf.fail=true
+local ok,err=pcall(w.process,w)
+ngx.log=oldlog
+assert(ok and checked and not page, tostring(err))
+local log=table.concat(messages)
+for _,field in ipairs({'CC counter unavailable','no memory','key=ccw:203.0.113.9','request_id=test','limit=100','seconds=30','host=app.example','method=GET','/api/items'}) do
+    assert(log:find(field,1,true),field)
+end
+assert(not log:find('hidden',1,true))
+ngx.shared.nova_waf.fail=false
+w.cache.cacheFixedIncr=function() return 'bad' end
+assert(not w:isCCAttack(true))
+method='POST'
+assert(not w:isCCAttack(true))
+''')
+test('P1 CC 第 101 次请求返回 429 并节流记录超限现场',r'''
+local W=require'waf'
+local oldlog=ngx.log
+local logs={}
+ngx.log=function(level,...) if level==ngx.WARN then logs[#logs+1]=table.concat({...}) end end
+local function request()
+    local w=W:new()
+    w.attack=function() end
+    w.isBigRequest=function() return false end
+    w.recordRequest=function() end
+    w.count={addReqCount=function() end,addReqDenyCount=function() end,addAttackCount=function() end}
+    return pcall(w.process,w)
+end
+ngx.shared.nova_waf:set('ccw:203.0.113.9',99,30)
+local pass=request()
+local ok,e=request()
+local again,e2=request()
+ngx.log=oldlog
+assert(pass and not ok and e.exit==429 and not again and e2.exit==429)
+assert(#logs==1 and logs[1]:find('count=101 limit=100 seconds=30',1,true))
+assert(logs[1]:find('request_id=test',1,true) and logs[1]:find('key=ccw:203.0.113.9',1,true))
+''')
 test('P1 challenge-passed CC uses independent fixed window',"local w=require'waf':new();for i=1,600 do assert(not w:isCCAttack(true)) end;assert(w:isCCAttack(true));clock=1030;assert(not w:isCCAttack(true))")
 test('P1 challenge-passed cookie does not amplify POST CC quota',"method='POST';local w=require'waf':new();for i=1,100 do assert(not w:isCCAttack(true)) end;assert(w:isCCAttack(true))")
+
+test('P1 微信浏览器静态资源与显式子资源不触发行为拦截',r'''
+local W=require'waf'
+local cases={
+    {'/getstock/assets/index-rVEkdcaA.js','script','GET'},
+    {'/getstock/assets/index-rVEkdcaA.js',nil,'GET'},
+    {'/getstock/assets/index.JS?v=1',nil,'GET'},
+    {'/getstock/assets/app.css','style','GET'},
+    {'/getstock/assets/logo.png','image','GET'},
+    {'/getstock/assets/app.woff2','font','GET'},
+    {'/getstock/resource','script','GET'},
+    {'/getstock/resource','image','GET'},
+    {'/getstock/api/data','empty','GET'},
+    {'/getstock/api/data','empty','POST'},
+}
+for _,mode in ipairs({'protection','monitor'}) do
+    for _,c in ipairs(cases) do
+        reset()
+        WAF_CONFIG.mode=mode;WAF_CONFIG.statistics='on'
+        WAF_CONFIG.behavior_defence='on';WAF_CONFIG.cc_challenge='auto';WAF_CONFIG.behavior_sample=0
+        ngx.var.remote_addr='61.242.135.84';ngx.var.host='wechat.etggc.com'
+        ngx.var.server_protocol='HTTP/2.0';ngx.var.request_uri=c[1];ngx.var.uri=c[1]:match('^[^?]+')
+        method=c[3];ngx.var.request_method=method
+        headers={
+            ['user-agent']='Mozilla/5.0 (iPhone; CPU iPhone OS 27_2_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.81(0x18005134) NetType/WIFI Language/zh_CN',
+            accept='*/*',['accept-language']='zh-CN,zh-Hans;q=0.9',
+            ['accept-encoding']='gzip, deflate, br, zstd',host='wechat.etggc.com',
+            origin='https://wechat.etggc.com',referer='https://wechat.etggc.com/getstock/',
+            ['sec-fetch-site']='same-origin',['sec-fetch-mode']='cors',['sec-fetch-dest']=c[2],
+            priority='u=1, i',
+        }
+        local w=W:new()
+        local verdict,score,reasons=w:behaviorVerdict()
+        assert(verdict==nil and score==0 and #reasons==0,c[1])
+        w:process()
+        assert(page==nil and (encoded==nil or encoded.attack_type~='Behavior Detection'),c[1])
+        assert((ngx.shared.nova_waf_count:get('count_reqDenyCount') or 0)==0,c[1])
+        assert((ngx.shared.nova_waf_count:get('count_attack_behavior_total') or 0)==0,c[1])
+        assert(ngx.shared.nova_waf_count:get('count_reqCount')==1,c[1])
+    end
+end
+''')
+test('P1 小程序 API 身份校验与页面导航行为检测仍生效',r'''
+local W=require'waf'
+for _,m in ipairs({'GET','POST'}) do
+    reset();method=m
+    WAF_CONFIG.behavior_defence='on';WAF_CONFIG.cc_challenge='auto';WAF_CONFIG.behavior_sample=0
+    ngx.var.uri='/api/orders';ngx.var.request_uri=ngx.var.uri
+    headers={['user-agent']='Mozilla/5.0 MicroMessenger/8.0.81',accept='application/json'}
+    local verdict,score,reasons=W:new():behaviorVerdict()
+    assert(verdict=='challenge' and score==0 and reasons[1]=='official-ua-mismatch')
+    local ok,e=pcall(function()W:new():process()end)
+    assert(not ok and e.exit==403)
+end
+for _,dest in ipairs({'document','iframe','frame'}) do
+    reset()
+    WAF_CONFIG.behavior_defence='on';WAF_CONFIG.cc_challenge='auto';WAF_CONFIG.behavior_sample=0
+    ngx.var.uri='/getstock/';ngx.var.request_uri=ngx.var.uri
+    headers={['user-agent']='Mozilla/5.0 MicroMessenger/8.0.81',accept='text/html',
+        ['sec-fetch-mode']='navigate',['sec-fetch-dest']=dest}
+    local verdict,score=W:new():behaviorVerdict()
+    assert(verdict=='challenge' and score>0,dest)
+end
+''')
+test('P1 微信静态资源仍受 CC 限流保护',r'''
+WAF_CONFIG.statistics='on';WAF_CONFIG.behavior_defence='on';WAF_CONFIG.cc_challenge='auto'
+WAF_CONFIG.cc_limit=1
+ngx.var.request_method='GET'
+ngx.var.uri='/getstock/assets/app.js';ngx.var.request_uri=ngx.var.uri
+headers={['user-agent']='Mozilla/5.0 MicroMessenger/8.0.81',accept='*/*',['sec-fetch-dest']='script'}
+local W=require'waf'
+W:new():process()
+local ok,e=pcall(function()W:new():process()end)
+assert(not ok and e.exit==429 and encoded.attack_type=='CC Attack')
+assert(ngx.shared.nova_waf_count:get('count_reqDenyCount')==1)
+assert((ngx.shared.nova_waf_count:get('count_attack_behavior_total') or 0)==0)
+''')
+test('P1 微信静态资源查询中的 SQL 注入仍被规则拦截',r'''
+WAF_CONFIG.statistics='on';WAF_CONFIG.behavior_defence='on';WAF_CONFIG.cc_challenge='auto'
+ngx.var.request_method='GET'
+ngx.var.uri='/getstock/assets/app.js';ngx.var.args='q=UNION%20SELECT'
+ngx.var.request_uri=ngx.var.uri..'?'..ngx.var.args
+headers={['user-agent']='Mozilla/5.0 MicroMessenger/8.0.81',accept='*/*',['sec-fetch-dest']='script'}
+local raw=assert(require'rule_loader'.read(ROOT..'rules/sqli.lua'))
+RULE_FILES.sqli={name=raw.name,positions={'uri'},rules=raw.rules}
+local ok,e=pcall(function()require'waf':new():process()end)
+assert(not ok and e.exit==403 and encoded.attack_type:find('Sql Injection',1,true))
+assert(ngx.shared.nova_waf_count:get('count_reqDenyCount')==1)
+assert((ngx.shared.nova_waf_count:get('count_attack_behavior_total') or 0)==0)
+''')
 test('P1 IPv6 representations share normalized CC and block keys',"local W=require'waf';ngx.var.remote_addr='2001:db8::1';local w1=W:new();for i=1,60 do assert(not w1:isCCAttack(false)) end;ngx.var.remote_addr='2001:0db8:0:0:0:0:0:1';local w2=W:new();for i=1,40 do assert(not w2:isCCAttack(false)) end;assert(w2:isCCAttack(false));ngx.var.remote_addr='2001:DB8::1';local w3=W:new();w3:blockIp(1);assert(w1:isBlockedIp() and w2:isBlockedIp())")
 test('P1 alipay host client qualifies only with its mandatory headers',"WAF_CONFIG.behavior_defence='on';WAF_CONFIG.cc_challenge='auto';WAF_CONFIG.behavior_sample=0;local W=require'waf';ngx.var.uri='/x';headers={['user-agent']='Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 Chrome/126 AlipayClient/10.5.60',['referer']='https://render.alipay.com/x',accept='application/json',['accept-language']='zh-CN'};local _,_,o1=W:new():behaviorScore();headers.accept=nil;local _,_,o2=W:new():behaviorScore();assert(o1==true and o2~=true)")
 test('P1 mini-program exemption needs appid, accept-encoding and no fetch metadata',"WAF_CONFIG.behavior_defence='on';WAF_CONFIG.cc_challenge='auto';WAF_CONFIG.behavior_sample=0;local W=require'waf';ngx.var.uri='/x';headers={['user-agent']='Mozilla/5.0 (Linux; Android 12; PLR-AL00 Build/HUAWEIPLR-AL00; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/146.0.7680.178 Mobile Safari/537.36 XWEB/1460265 MMWEBSDK/20250205 MMWEBID/3489 wxwork/5.0.16.87754 MicroMessenger/8.0.28.48(0x28001c30) MiniProgramEnv/android Luggage/3.2.1.c3e3571c NetType/WIFI Language/zh_CN ABI/arm64',['referer']='https://servicewechat.com/test-mini-program/1/page-frame.html',appid='test-mini-program',['accept-encoding']='gzip,compress,br,deflate',accept='application/json',['accept-language']='zh-CN'};local Q;Q=function() local _,_,o=W:new():behaviorScore();return o==true end;headers.appid=nil;assert(not Q());headers.appid='wx1';headers['accept-encoding']=nil;assert(not Q());headers['accept-encoding']='gzip';headers['sec-fetch-mode']='cors';assert(not Q())")
 test('P1 mini-program exemption requires an anchored official referer',"WAF_CONFIG.behavior_defence='on';WAF_CONFIG.cc_challenge='auto';WAF_CONFIG.behavior_sample=0;local W=require'waf';ngx.var.uri='/x';headers={['user-agent']='Mozilla/5.0 (Linux; Android 12; PLR-AL00 Build/HUAWEIPLR-AL00; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/146.0.7680.178 Mobile Safari/537.36 XWEB/1460265 MMWEBSDK/20250205 MMWEBID/3489 wxwork/5.0.16.87754 MicroMessenger/8.0.28.48(0x28001c30) MiniProgramEnv/android Luggage/3.2.1.c3e3571c NetType/WIFI Language/zh_CN ABI/arm64',['referer']='https://servicewechat.com/test-mini-program/1/page-frame.html',appid='test-mini-program',['accept-encoding']='gzip,compress,br,deflate',accept='application/json',['accept-language']='zh-CN'};local Q;Q=function() local _,_,o=W:new():behaviorScore();return o==true end;local R;R=function(v) headers['referer']=v;return Q() end;assert(R('https://servicewechat.com/wx1/page-frame.html'));assert(R('https://www.mp.weixin.qq.com/s/x'));assert(not R('https://servicewechat.com.evil.test/page-frame.html'));assert(not R('https://servicewechat.com@evil.test/x'));assert(not R('http://servicewechat.com/wx1/page-frame.html'));assert(not R('https://evil.test/?u=https://servicewechat.com/x'))")
 test('P1 forging mini-program UA cannot lower the challenge threshold',"WAF_CONFIG.behavior_defence='on';WAF_CONFIG.cc_challenge='auto';WAF_CONFIG.behavior_sample=0;local W=require'waf';ngx.var.uri='/x';headers={['user-agent']='Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 Chrome/146 wxwork/5.0.16 MicroMessenger/8.0.28 MiniProgramEnv/android',['accept-encoding']='gzip,br',['accept-language']='zh-CN',['sec-ch-ua']='Chromium';appid='wx1'};local Q;Q=function() local _,_,o=W:new():behaviorScore();return o==true end;assert(not Q());assert(W:new():behaviorVerdict()~=nil)")
-test('P1 mini-program UA keyword without Accept/Accept-Language is still challenged',"WAF_CONFIG.behavior_defence='on';WAF_CONFIG.cc_challenge='auto';WAF_CONFIG.behavior_sample=0;local W=require'waf';ngx.var.uri='/x';headers={['user-agent']='Mozilla/5.0 (Linux; Android 12; PLR-AL00 Build/HUAWEIPLR-AL00; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/146.0.7680.178 Mobile Safari/537.36 XWEB/1460265 MMWEBSDK/20250205 MMWEBID/3489 wxwork/5.0.16.87754 MicroMessenger/8.0.28.48(0x28001c30) MiniProgramEnv/android Luggage/3.2.1.c3e3571c NetType/WIFI Language/zh_CN ABI/arm64',['referer']='https://servicewechat.com/test-mini-program/1/page-frame.html',appid='test-mini-program',['accept-encoding']='gzip,compress,br,deflate'};local Q;Q=function() local _,_,o=W:new():behaviorScore();return o==true end;assert(not Q());assert(W:new():behaviorVerdict()=='challenge');reset();WAF_CONFIG.behavior_defence='on';WAF_CONFIG.cc_challenge='auto';WAF_CONFIG.behavior_sample=0;local W=require'waf';ngx.var.uri='/x';headers={['user-agent']='Mozilla/5.0 (Linux; Android 12; PLR-AL00 Build/HUAWEIPLR-AL00; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/146.0.7680.178 Mobile Safari/537.36 XWEB/1460265 MMWEBSDK/20250205 MMWEBID/3489 wxwork/5.0.16.87754 MicroMessenger/8.0.28.48(0x28001c30) MiniProgramEnv/android Luggage/3.2.1.c3e3571c NetType/WIFI Language/zh_CN ABI/arm64',['referer']='https://servicewechat.com/test-mini-program/1/page-frame.html',appid='test-mini-program',['accept-encoding']='gzip,compress,br,deflate',accept='application/json'};assert(W:new():behaviorVerdict()~=nil);reset();WAF_CONFIG.behavior_defence='on';WAF_CONFIG.cc_challenge='auto';WAF_CONFIG.behavior_sample=0;local W=require'waf';ngx.var.uri='/x';headers={['user-agent']='Mozilla/5.0 (Linux; Android 12; PLR-AL00 Build/HUAWEIPLR-AL00; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/146.0.7680.178 Mobile Safari/537.36 XWEB/1460265 MMWEBSDK/20250205 MMWEBID/3489 wxwork/5.0.16.87754 MicroMessenger/8.0.28.48(0x28001c30) MiniProgramEnv/android Luggage/3.2.1.c3e3571c NetType/WIFI Language/zh_CN ABI/arm64',['referer']='https://servicewechat.com/test-mini-program/1/page-frame.html',appid='test-mini-program',['accept-encoding']='gzip,compress,br,deflate',['accept-language']='zh-CN'};assert(W:new():behaviorVerdict()~=nil)")
+test('P1 小程序生产报文在阈值9下兼容可选协商头和并发请求',MINI_PROGRAM_REQUEST+r'''
+for _,mode in ipairs({'protection','monitor'}) do
+    for _,m in ipairs({'GET','POST'}) do
+        for _,optional in ipairs({{}, {accept='application/json'}, {['accept-language']='zh-CN'},
+            {accept='application/json',['accept-language']='zh-CN'}, {accept='',['accept-language']=''}}) do
+            reset();method=m;mini_request();WAF_CONFIG.mode=mode
+            WAF_CONFIG.behavior_block_score=1
+            for k,v in pairs(optional) do headers[k]=v end
+            ngx.shared.nova_waf:set('beh:125.125.100.120','999.980|20.0|6',180)
+            for i=1,12 do
+                local w=W:new()
+                local score,reasons,official=w:behaviorScore()
+                assert(score==0 and #reasons==0 and official==true)
+                assert(w:behaviorVerdict()==nil)
+                w:process()
+                assert(page==nil and (encoded==nil or encoded.attack_type~='Behavior Detection'))
+                clock=clock+0.02
+            end
+            assert((ngx.shared.nova_waf_count:get('count_reqDenyCount') or 0)==0)
+            assert((ngx.shared.nova_waf_count:get('count_attack_behavior_total') or 0)==0)
+        end
+    end
+end
+''')
+test('P1 小程序可选协商头不放宽必要宿主特征校验',MINI_PROGRAM_REQUEST+r'''
+local invalid={
+    {'referer',false}, {'referer','https://servicewechat.com.evil.test/x'},
+    {'referer','https://servicewechat.com@evil.test/x'}, {'referer','http://servicewechat.com/x'},
+    {'referer','https://evil.test/?u=https://servicewechat.com/x'},
+    {'appid',false}, {'appid',''}, {'accept-encoding',false}, {'accept-encoding',''},
+    {'user-agent','Mozilla/5.0 Chrome/146'},
+    {'sec-fetch-mode','cors'}, {'sec-fetch-dest','empty'}, {'sec-fetch-site','same-origin'},
+}
+for _,c in ipairs(invalid) do
+    reset();mini_request();headers[c[1]]=c[2] or nil
+    local _,_,official=W:new():behaviorScore()
+    assert(official~=true,c[1]..'='..tostring(c[2]))
+    if c[1]~='user-agent' and not c[1]:find('sec-fetch-',1,true) then
+        headers.accept='application/json'
+        assert(W:new():behaviorVerdict()=='challenge')
+        local ok,e=pcall(function()W:new():process()end)
+        assert(not ok and e.exit==403)
+    end
+end
+''')
+test('P1 非导航 API 不累计导航时序分且真实导航仍触发阈值9',MINI_PROGRAM_REQUEST+r'''
+mini_request();headers.referer='https://pos.etggc.com/'
+ngx.shared.nova_waf:set('beh:125.125.100.120','999.980|20.0|6',180)
+for i=1,12 do
+    local verdict,score,reasons=W:new():behaviorVerdict()
+    assert(verdict==nil and score==8)
+    for _,reason in ipairs(reasons) do
+        assert(reason~='rapid-repeat' and reason~='regular-timing' and reason~='cold-navigation')
+    end
+    clock=clock+0.02
+end
+reset();mini_request()
+headers={['user-agent']='Mozilla/5.0 Chrome/146',accept='text/html',
+    ['sec-fetch-mode']='navigate',['sec-fetch-dest']='document'}
+ngx.var.uri='/page';ngx.var.request_uri='/page'
+ngx.shared.nova_waf:set('beh:125.125.100.120','999.980|20.0|2',180)
+local verdict,score,reasons=W:new():behaviorVerdict()
+local rapid,regular=false,false
+for _,reason in ipairs(reasons) do
+    rapid=rapid or reason=='rapid-repeat';regular=regular or reason=='regular-timing'
+end
+assert(verdict=='challenge' and score==9 and rapid and regular)
+''')
+test('P1 小程序行为兼容不绕过 CC 和 SQL 注入拦截',MINI_PROGRAM_REQUEST+r'''
+mini_request();WAF_CONFIG.cc_limit=1
+W:new():process()
+local ok,e=pcall(function()W:new():process()end)
+assert(not ok and e.exit==429 and encoded.attack_type=='CC Attack')
+assert(ngx.shared.nova_waf_count:get('count_reqDenyCount')==1)
+reset();mini_request()
+ngx.var.args='q=UNION%20SELECT';ngx.var.request_uri=ngx.var.uri..'?'..ngx.var.args
+local raw=assert(require'rule_loader'.read(ROOT..'rules/sqli.lua'))
+RULE_FILES.sqli={name=raw.name,positions={'uri'},rules=raw.rules}
+ok,e=pcall(function()W:new():process()end)
+assert(not ok and e.exit==403 and encoded.attack_type:find('Sql Injection',1,true))
+assert(ngx.shared.nova_waf_count:get('count_reqDenyCount')==1)
+assert((ngx.shared.nova_waf_count:get('count_attack_behavior_total') or 0)==0)
+''')
 test('P1 complete mini-program client is exempt from behavior scoring',"WAF_CONFIG.behavior_defence='on';WAF_CONFIG.cc_challenge='auto';WAF_CONFIG.behavior_sample=0;local W=require'waf';ngx.var.uri='/saleAideServerNew/api/memberDetail/memberDetailHandleMiniP';headers={['user-agent']='Mozilla/5.0 (Linux; Android 12; PLR-AL00 Build/HUAWEIPLR-AL00; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/146.0.7680.178 Mobile Safari/537.36 XWEB/1460265 MMWEBSDK/20250205 MMWEBID/3489 wxwork/5.0.16.87754 MicroMessenger/8.0.28.48(0x28001c30) MiniProgramEnv/android Luggage/3.2.1.c3e3571c NetType/WIFI Language/zh_CN ABI/arm64',['referer']='https://servicewechat.com/test-mini-program/1/page-frame.html',appid='test-mini-program',['accept-encoding']='gzip,compress,br,deflate',accept='application/json',['accept-language']='zh-CN'};local s,r,official=W:new():behaviorScore();assert(official==true and s==0 and #r==0);for i=1,3 do assert(W:new():behaviorVerdict()==nil) end;reset();WAF_CONFIG.behavior_defence='on';WAF_CONFIG.cc_challenge='auto';WAF_CONFIG.behavior_sample=0;local W=require'waf';ngx.var.uri='/saleAideServerNew/api/memberDetail/memberDetailHandleMiniP';headers={['user-agent']='Mozilla/5.0 (Linux; Android 12; PLR-AL00 Build/HUAWEIPLR-AL00; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/146.0.7680.178 Mobile Safari/537.36 XWEB/1460265 MMWEBSDK/20250205 MMWEBID/3489 wxwork/5.0.16.87754 MicroMessenger/8.0.28.48(0x28001c30) MiniProgramEnv/android Luggage/3.2.1.c3e3571c NetType/WIFI Language/zh_CN ABI/arm64',['referer']='https://servicewechat.com/test-mini-program/1/page-frame.html',appid='test-mini-program',['accept-encoding']='gzip,compress,br,deflate',accept='text/html,application/xhtml+xml',['accept-language']='zh_CN'};assert(W:new():behaviorVerdict()==nil)")
 test('P1 behavior detection catches curl and Go clients without blocking JSON API or XHR',"WAF_CONFIG.behavior_defence='on';WAF_CONFIG.cc_challenge='auto';WAF_CONFIG.behavior_sample=2;local W=require'waf';headers={['user-agent']='curl/8.5.0',accept='*/*'};ngx.var.uri='/';for i=1,2 do assert(W:new():behaviorVerdict()==nil) end;local v=W:new():behaviorVerdict();assert(v=='challenge');local ok,e=pcall(function()W:new():process()end);assert(not ok and e.exit==403);local keys=ngx.shared.nova_waf:get_keys();for _,k in ipairs(keys) do assert(not k:find('^chal:')) end;reset();WAF_CONFIG.behavior_defence='on';WAF_CONFIG.cc_challenge='auto';WAF_CONFIG.behavior_sample=1;headers={['user-agent']='Go-http-client/1.1'};ngx.var.uri='/page';assert(W:new():behaviorVerdict()==nil);assert(W:new():behaviorVerdict()=='challenge');reset();WAF_CONFIG.behavior_defence='on';WAF_CONFIG.cc_challenge='auto';WAF_CONFIG.behavior_sample=1;headers={['user-agent']='curl/8.5.0',accept='application/json'};ngx.var.uri='/api/orders';for i=1,5 do assert(W:new():behaviorVerdict()==nil) end;headers={['user-agent']='curl/8.5.0',accept='*/*',['sec-fetch-dest']='empty'};for i=1,5 do assert(W:new():behaviorVerdict()==nil) end;headers={['user-agent']='curl/8.5.0',accept='*/*'};ngx.var.uri='/app.js';for i=1,5 do assert(W:new():behaviorVerdict()==nil) end")
 test('P1 sustained CC violations auto-block across windows without single-window false block',"WAF_CONFIG.cc_block_count=3;WAF_CONFIG.cc_limit=2;WAF_CONFIG.cc_seconds=30;local W=require'waf';for i=1,10 do local w=W:new();pcall(function()w:handleCC('cc','rate')end) end;assert(not W:new():isBlockedIp());clock=1031;pcall(function()W:new():handleCC('cc','rate')end);assert(not W:new():isBlockedIp());clock=1062;pcall(function()W:new():handleCC('cc','rate')end);assert(W:new():isBlockedIp())")

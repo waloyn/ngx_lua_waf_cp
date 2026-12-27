@@ -166,9 +166,11 @@ local function official_client(ctx, lower_ua)
         return accept ~= nil and accept ~= "" and accept_lang ~= nil and accept_lang ~= ""
             and not has_token(lower_ua, WECHAT_HOST_TOKENS)
     end
+    -- 微信/企微原生小程序可以省略 Accept 和 Accept-Language，不能套用浏览器协商头要求。
+    local appid = header(ctx, "appid")
+    local encoding = header(ctx, "accept-encoding")
     return has_token(lower_ua, WECHAT_HOST_TOKENS)
-        and accept ~= nil and accept ~= "" and accept_lang ~= nil and accept_lang ~= ""
-        and header(ctx, "appid") ~= nil and header(ctx, "accept-encoding") ~= nil
+        and appid ~= nil and appid ~= "" and encoding ~= nil and encoding ~= ""
 end
 
 -- 是否声明为官方小程序宿主 UA（仅候选判定，不代表已通过头部完整性校验）
@@ -177,7 +179,7 @@ function _M.isOfficialHostUA(ctx)
     return has_token(lower_ua, WECHAT_HOST_TOKENS) or string.find(lower_ua, ALIPAY_UA_TOKEN, 1, true) ~= nil
 end
 
--- 是否通过官方宿主头部完整性校验（宣称宿主身份 + 完整协商头 + 官方 Referer 锚定）
+-- 是否匹配官方宿主请求形态（不是身份认证；请求仍须经过 CC 和攻击规则检测）
 function _M.isOfficialClient(ctx)
     local lower_ua = string.lower(header(ctx, "user-agent") or "")
     if not (has_token(lower_ua, WECHAT_HOST_TOKENS) or string.find(lower_ua, ALIPAY_UA_TOKEN, 1, true)) then

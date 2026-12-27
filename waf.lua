@@ -359,7 +359,7 @@ function Waf:behaviorScore()
     if WAF_CONFIG["behavior_defence"] == "off" then
         return 0, {}, false
     end
-    return behavior.evaluate(self, self:isBehaviorCandidate())
+    return behavior.evaluate(self, self:isNavigationRequest())
 end
 
 -- 统一的拦截响应：按 status 返回（403=规则拦截，429=CC 限流）
@@ -585,6 +585,26 @@ function Waf:isBigRequest()
     return false
 end
 
+-- 诊断仅包含路径，排除查询参数、请求头和正文。限制外部字段长度并转义控制字符。
+function Waf:logCC(event, key, count, limit, seconds, err)
+    local uri = escapeAudit(ngx.var.uri or '', 384)
+    local reason = escapeAudit(tostring(err or '-'), 128)
+    ngx.log(ngx.WARN, event, ' request_id=', self.request_id or '-',
+        ' ip=', self.ip, ' ip_key=', self.ip_key or self.ip, ' key=', key,
+        ' count=', count or '-', ' limit=', limit, ' seconds=', seconds,
+        ' method=', ngx.req.get_method(), ' host=', self.host,
+        ' error=', string.format('%q', reason), ' uri=', string.format('%q', uri))
+end
+
+function Waf:logCCExceeded(event)
+    local cc = self.cc_exceeded
+    if cc then
+        self:logCC(event, cc.key, cc.count, cc.limit, cc.seconds)
+    else
+        ngx.log(ngx.WARN, event, ' ip=', self.ip)
+    end
+end
+
 function Waf:isCCAttack(passed)
     if WAF_CONFIG["cc_defence"] == "off" then
         return false
@@ -608,13 +628,21 @@ function Waf:isCCAttack(passed)
         end
     end
 
-    -- 原子递增，避免高并发计数丢失
-    if seconds <= 0 or limit < 1 then return true end
-    local count = self.cache:cacheFixedIncr(key, 1, seconds)
-    if not count or count > limit then
-        return true
+    -- 计数异常只跳过本次 CC 判定，后续行为检测和规则检测照常执行。
+    local count, err
+    if seconds <= 0 or limit < 1 then
+        err = 'invalid CC configuration'
+    else
+        count, err = self.cache:cacheFixedIncr(key, 1, seconds)
     end
-    return false
+    if type(count) ~= 'number' or count < 1 or count % 1 ~= 0 then
+        self:logCC('CC counter unavailable, fail-open', key, nil, limit, seconds, err or 'invalid count')
+        return false
+    end
+    if count <= limit then return false end
+    -- 仅在超限时保留现场，沿用原有挑战和拦截分支的日志节流。
+    self.cc_exceeded = { key = key, count = count, limit = limit, seconds = seconds }
+    return true
 end
 
 -- 人机挑战是否启用（cc_challenge=off 时全部回退为原有 429/403 语义）
@@ -629,8 +657,13 @@ function Waf:behaviorVerdict()
     end
     local declared = behavior.isOfficialHostUA(self)
     if not self:isBehaviorCandidate() then
-        -- 声明为微信/企微/支付宝宿主却走结构化 API Accept：只有通过头部完整性校验的真实宿主放行，
-        -- 伪造 UA 不能借“非候选请求”绕过行为判定
+        -- 微信内置浏览器也携带宿主 UA，不能用原生小程序头部校验推翻子资源的排除结果。
+        local dest = behavior.header(self, "sec-fetch-dest")
+        if self:isStaticResource() or (dest and dest ~= "document" and dest ~= "iframe" and dest ~= "frame") then
+            return nil, 0, {}
+        end
+        -- 声明为微信/企微/支付宝宿主却走结构化 API Accept：仍须匹配宿主请求形态，
+        -- 不能仅凭 UA 借“非候选请求”绕过行为判定。
         if declared and not behavior.isOfficialClient(self) then
             return "challenge", 0, { "official-ua-mismatch" }
         end
@@ -712,6 +745,7 @@ function Waf:handleCC(reason, detail)
             on_issue = function(created)
                 self.count:addReqDenyCount()
                 if created and self:shouldLogThrottled('cc_challenge') then
+                    self:logCCExceeded('CC Challenge')
                     self:recordRequest('CC Challenge', '')
                     self.count:addAttackCount('CC Challenge', self.ip, self.host, ngx.var.request_uri)
                 end
@@ -720,7 +754,7 @@ function Waf:handleCC(reason, detail)
         if issued then return end
     end
     if self:shouldLogThrottled("cc_block") then
-        ngx.log(ngx.WARN, "CC Attack: ", self.ip, " (", tostring(detail or reason), ")")
+        self:logCCExceeded("CC Attack (" .. tostring(detail or reason) .. ")")
         self:recordRequest("CC Attack", "")
         self.count:addAttackCount("cc", self.ip, self.host, ngx.var.request_uri)
     end
@@ -979,7 +1013,7 @@ function Waf:process()
     end
 
     local is_monitor = (mode == "monitor")
-    -- 已通过人机挑战的浏览器在有效期内跳过 CC 与行为检测（规则检测仍然生效）
+    -- 已通过人机挑战的请求使用独立 CC 额度并跳过行为检测，规则检测仍然生效。
     local passed = self:hasPassedChallenge()
 
     if self:isBlackIp() then
@@ -998,7 +1032,7 @@ function Waf:process()
         if is_monitor then
             -- 监控模式仅记录，不拦截
             if self:shouldLogThrottled("cc_block") then
-                ngx.log(ngx.WARN, "CC Attack (monitor): ", self.ip)
+                self:logCCExceeded("CC Attack (monitor)")
                 self:recordRequest("CC Attack", "")
                 self.count:addAttackCount("cc", self.ip, self.host, ngx.var.request_uri)
             end
@@ -1009,7 +1043,7 @@ function Waf:process()
     elseif passed and self:isCCAttack(true) then
         -- 已通过挑战但仍超出限流阈值，说明是持续刷量，直接 429（累计多窗后可触发临时封禁）
         if self:shouldLogThrottled("cc_block") then
-            ngx.log(ngx.WARN, "CC flood after challenge: ", self.ip)
+            self:logCCExceeded("CC flood after challenge")
             self:recordRequest("CC Attack", "")
             self.count:addAttackCount("cc", self.ip, self.host, ngx.var.request_uri)
         end

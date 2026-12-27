@@ -114,8 +114,9 @@
   - UA 特征：空/超短 UA、curl/wget/python-requests/okhttp 等自动化客户端
   - 协议与头部完整性：HTTP/1.0、缺少 Accept / Accept-Language / Accept-Encoding
   - 浏览器一致性：Mozilla UA 缺少 `Sec-Fetch-*`、Chromium UA 缺少 `Sec-CH-UA`、Header 数量过少
-  - 请求间隔规律性：连续请求间隔稳定在 ±8ms 内（脚本定时器特征）、导航间隔 <60ms
+  - 请求间隔规律性：仅对页面导航评估连续请求间隔稳定在 ±8ms 内、导航间隔 <60ms，不对 API 请求计入导航间隔分
   - 首次冷启动导航（无 Referer 且无 Cookie）
+- **微信/企微小程序兼容**：匹配宿主 UA、HTTPS 官方 Referer、非空 AppID 与 Accept-Encoding，且无 Fetch Metadata 的请求不参与行为评分；不强制要求 Accept / Accept-Language。此头部组合不是身份认证，CC 限流及攻击规则检测仍生效。
 - **四级挑战**：`js`（哈希工作量证明）、`redirect`（5 秒等待跳转）、`slider`（滑块对齐缺口）、`captcha`（内置 5x7 点阵 SVG 字符验证码，非文本节点）
 - **auto 模式**：按同一 IP 的触发次数自动逐级升级，默认顺序 `js → redirect → slider → captcha`
 - **通行凭据**：验证通过后签发绑定客户端 IP 的签名 Cookie（`nova_waf_pass`），在 `cc_challenge_ttl` 内跳过 CC 与行为检测；`cc_challenge_ttl = 0` 时不签发 Cookie、不接受已有通行凭据；已通过者使用放大 `cc_passed_factor` 倍的独立限流阈值，防止解一次题后无限刷
