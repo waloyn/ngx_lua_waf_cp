@@ -335,7 +335,7 @@ function _M:onExitNginx()
     self.lock_dict:delete(self.LOCK_KEY)
 end
 
-function _M:Incr(key, expireTime)
+function _M:Incr(key, expireTime, amount)
     -- 未开启统计
     if WAF_CONFIG and WAF_CONFIG["statistics"] == "off" then
         return
@@ -370,9 +370,9 @@ function _M:Incr(key, expireTime)
 
     -- 无论是否持有归档锁，当前请求的原子递增计数：
     -- 1. count_ 前缀作为进程启动以来的总计（保留在内存中，不被按小时删除）
-    self.cache:cacheIncr(self.KEY_PREFIX .. key, 1, expireTime)
+    self.cache:cacheIncr(self.KEY_PREFIX .. key, amount or 1, expireTime)
     -- 2. hourly_ 前缀作为当前小时的独立统计（按小时归档落盘并清空）
-    self.cache:cacheIncr(self.HOURLY_PREFIX .. key, 1, expireTime or DYNAMIC_KEY_TTL)
+    self.cache:cacheIncr(self.HOURLY_PREFIX .. key, amount or 1, expireTime or DYNAMIC_KEY_TTL)
 end
 
 return _M

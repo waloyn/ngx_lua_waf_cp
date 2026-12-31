@@ -9,11 +9,14 @@ import ctypes as C
 import ctypes.util
 import hashlib
 import hmac
+import io
 import json
 import os
 from pathlib import Path
 import re
+import struct
 import tempfile
+import zipfile
 from lupa.luajit21 import LuaRuntime
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -405,7 +408,13 @@ test('P1 provider selection rejects foreign CDN header',"local i=require'ip';WAF
 test('P1 XFF strips trusted peers from right',"local i=require'ip';WAF_CONFIG.trust_proxy='on';WAF_CONFIG.proxy_ips='10.0.0.0/8';ngx.var.remote_addr='10.0.0.1';ngx.var.http_x_forwarded_for='127.0.0.1, 198.51.100.9, 10.0.0.2';assert(i.getClientIP()=='198.51.100.9');ngx.var.remote_addr='203.0.113.9';assert(i.getClientIP()=='203.0.113.9')")
 test('P1 IPv6 validation and CIDR are strict and supported',"local i=require'ip';assert(i.isValidIPv6('2001:db8::1') and i.isValidIPv6('::ffff:192.0.2.1') and not i.isValidIPv6('1:2:3:4:5:6:7:8:9') and not i.isValidIPv6('1::2::3'));local r=i.parseCidrRange('2001:db8::/32');assert(r and i.isIpInCidrs('2001:db8::abcd',{r}) and not i.isIpInCidrs('2001:db9::1',{r}))")
 test('P1 Host never bypasses WAF',"WHITE_HOST_SET['trusted.example']=true;headers.host='trusted.example';local w=require'waf':new();assert(not w:isWhiteHost() and w.host=='app.example')")
-test('P1 all shipped rules load as pure data',"local n=0;for file in io.popen('ls -1 '..ROOT..'rules'):lines() do local r,e=require'rule_loader'.read(ROOT..'rules/'..file);assert(r,file..': '..tostring(e));n=n+#r.rules end;assert(n==201)")
+test('P1 invalid rule policies fail validation',r'''
+local loader=require'rule_loader'
+for _,option in ipairs({'action="audti"','confidence=1.5','confidence="unknown"','confidence=0','confidence=4'}) do
+    assert(not loader.parse('return {position="body",rules={{pattern="word",name="example",'..option..'}}}'),option)
+end
+assert(not loader.parse('return {position="uri",rules={{pattern="   ",name="empty"}}}'))
+''')
 test('P1 rule loader rejects executable code, loops, bytecode',"local r=require'rule_loader';assert(r.parse('if os then REVIEW_MARKER=true end return {rules={}}')==nil);assert(r.parse('while true do end')==nil);assert(r.parse(string.dump(function()return {} end))==nil);assert(REVIEW_MARKER==nil)")
 test('P1 rule loader rejects invalid schema and regex',"local r=require'rule_loader';assert(r.parse('return {position=\"bad\",rules={}}')==nil);assert(r.parse('return {position=\"uri\",rules={{pattern=\"[\",name=\"bad\"}}}')==nil)")
 test('P1 logger cache has bounded host cardinality',"package.loaded.logger=nil;WAF_CONFIG.log_max_hosts=4;local l=require'logger';local unique={};for i=1,1000 do unique[l:new('host'..i)]=true end;local n=0;for _ in pairs(unique)do n=n+1 end;assert(n<=5);local instance=l:new('x');assert(next(instance.buffer_data)==nil);assert(instance:log(string.rep('x',65537))==false)")
@@ -491,6 +500,185 @@ test('P2 monitor detects without denial or exit',"WAF_CONFIG.mode='monitor';WAF_
 test('P2 failed body read does not silently become empty',"body=nil;body_file='/tmp/nonexistent-waf-body-file';local b,e=require'request'.readBody(4);assert(b==nil and e)")
 # Init in the isolated VM; directory creation is stubbed, but configuration/rules use real files.
 execute("dofile(ROOT..'init.lua')")
+L.globals().RULE_NAMES = table(sorted(p.stem for p in (ROOT/'rules').glob('*.lua')))
+ALL_RULES = r'''
+local W=require'waf'
+WAF_CONFIG.statistics='on';WAF_CONFIG.possibly_count=2;WAF_CONFIG.audit_log_interval=0
+load_rules()
+assert(#RULE_NAMES>0)
+for _,key in ipairs(RULE_NAMES) do assert(RULE_FILES[key] and #RULE_FILES[key].rules>0,key) end
+local counts=ngx.shared.nova_waf_count
+local function request(uri,data,media,h,verb)
+    encoded=nil;page=nil;body=data or '';headers=h or {accept='application/json'}
+    method=verb or (data and 'POST' or 'GET');ngx.var.request_method=method
+    ngx.var.request_uri=uri;ngx.var.uri=uri:match('^[^?]+');ngx.var.args=uri:match('%?(.*)')
+    ngx.var.http_user_agent=headers['user-agent'];ngx.var.content_type=media
+    local w=W:new();local ok,err=pcall(w.process,w)
+    if not ok then
+        if type(err)~='table' or not err.exit then error(err) end
+        return err.exit
+    end
+    return 200
+end
+'''
+# Build small container fixtures without requiring external document libraries or private workbooks.
+def office_container(part):
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, 'w') as bundle:
+        for name, text in [('[Content_Types].xml', '<Types/>'), (part, '<document/>')]:
+            bundle.writestr(zipfile.ZipInfo(name), text)
+    return stream.getvalue()
+
+
+def compound_container():
+    data = bytearray(1536)
+    data[:8] = bytes.fromhex('d0cf11e0a1b11ae1')
+    struct.pack_into('<5H', data, 24, 62, 3, 65534, 9, 6)
+    struct.pack_into('<II', data, 44, 1, 0)
+    struct.pack_into('<I', data, 76, 1)
+    data[512:532] = 'Root Entry'.encode('utf-16le')
+    struct.pack_into('<HBB', data, 576, 22, 5, 1)
+    struct.pack_into('<II', data, 1024, 0xfffffffe, 0xfffffffd)
+    return bytes(data)
+
+
+pdf_header = b'%PDF-1.4\n%\xe2\xe3\xcf\xd3\n'
+pdf = pdf_header + b'xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 1 >>\nstartxref\n%d\n%%%%EOF\n' % len(pdf_header)
+L.globals().DOCUMENTS = table([
+    ['xls', 'application/vnd.ms-excel', compound_container()],
+    ['xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', office_container('xl/workbook.xml')],
+    ['docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', office_container('word/document.xml')],
+    ['pptx', 'application/vnd.openxmlformats-officedocument.presentationml.presentation', office_container('ppt/presentation.xml')],
+    ['pdf', 'application/pdf', pdf],
+])
+test('P1 binary documents share raw and multipart file handling',ALL_RULES+r'''
+local multipart='multipart/form-data; boundary=B'
+for _,doc in ipairs(DOCUMENTS) do
+    local ext,media,bytes=unpack(doc)
+    local form='--B\r\nContent-Disposition: form-data; name="file"; filename="report.'..ext..'"\r\nContent-Type: '..media..'\r\n\r\n'..bytes..'\r\n--B--\r\n'
+    WAF_CONFIG.file_scan_max_size=#bytes
+    assert(request('/upload',bytes,media)==200 and not encoded,ext)
+    assert(request('/upload',bytes,'APPLICATION/OCTET-STREAM ; name=report',nil,'PUT')==200 and not encoded,ext)
+    assert(request('/upload',form,multipart)==200 and not encoded,ext)
+    WAF_CONFIG.file_scan_max_size=#bytes-1
+    assert(request('/upload',bytes,media,nil,'PATCH')==413 and encoded.attack_type=='File scan limit',ext)
+    assert(encoded.request_data:find('upload body omitted',1,true))
+    assert(request('/upload',form,multipart)==413,ext)
+    WAF_CONFIG.mode='monitor'
+    assert(request('/upload',bytes,'application/octet-stream')==200 and encoded.attack_type=='File scan limit',ext)
+    assert(request('/upload',form,multipart)==200 and encoded.attack_type=='File scan limit',ext)
+    WAF_CONFIG.mode='protection'
+end
+assert(not counts:get('count_attack_vuln_total') and not counts:get('count_rule_hits'))
+''')
+test('P1 binary classification keeps text and request metadata checks',ALL_RULES+r'''
+local decoder=require'decoder'
+for _,doc in ipairs(DOCUMENTS) do
+    local ext,media,bytes=unpack(doc)
+    assert(not decoder.is_binary_upload(bytes:sub(1,12),media),ext)
+    assert(not decoder.is_binary_upload(bytes,'application/json'),ext)
+    assert(not decoder.is_binary_upload('normal text',media),ext)
+end
+assert(not decoder.is_binary_upload(DOCUMENTS[2][3],DOCUMENTS[3][2]))
+assert(request('/import.xls','<script>test</script>','application/vnd.ms-excel')==403)
+assert(encoded.rule_match.family=='XSS' and encoded.rule_match.position=='body')
+local bytes=DOCUMENTS[1][3]
+assert(request('/config.json',bytes,'application/octet-stream')==403)
+assert(encoded.rule_match.position=='uri' and encoded.request_data:find('upload body omitted',1,true))
+assert(request('/upload',bytes,'application/vnd.ms-excel',{['user-agent']='-'})==403)
+assert(encoded.rule_match.position=='user-agent')
+''')
+test('P1 raw document bytes reach upload rules without text decoding',ALL_RULES+r'''
+local header={['content-disposition']='attachment; filename = "report.php"'}
+assert(request('/upload',DOCUMENTS[1][3],'application/octet-stream',header)==403)
+assert(encoded.rule_match.family=='File Upload' and encoded.rule_match.position=='body')
+local bytes=DOCUMENTS[1][3]
+local marker='raw%20marker'
+RULE_FILES.upload.rules[#RULE_FILES.upload.rules+1]={pattern=marker,name='Test document marker',confidence=2}
+assert(request('/upload',bytes:sub(1,-#marker-1)..marker,'application/vnd.ms-excel')==403)
+assert(encoded.rule_match.position=='file' and encoded.rule_match.family=='File Upload')
+assert(not encoded.request_data:find(marker,1,true))
+''')
+test('P1 all rules accept common application data without scoring',ALL_RULES+r'''
+for _,uri in ipairs({'/home/index','/api/home/banner','/tmp/report.pdf','/releases/v1.1',
+    '/api/order_list','/v3/api-docs-preview','/swagger-ui-guide','/static/config.jsonp'}) do
+    assert(request(uri)==200 and not encoded,uri)
+end
+for _,endpoint in ipairs({'health','healthcheck','info'}) do
+    assert(request('/actuator/'..endpoint,nil,nil,{})==200 and not encoded,endpoint)
+end
+local data='{"version":"1.0.1","stats":"daily","info":{"order_list":["save","monitor"]},"last_update":"today","user_view":"summary"}'
+assert(request('/orders',data,'application/json')==200 and not encoded)
+assert(request('/notify','email=dev_team@company.internal','application/x-www-form-urlencoded')==200 and not encoded)
+assert(not counts:get('count_rule_hits') and not counts:get('count_attack_vuln_total'))
+''')
+test('P1 legitimate corpus through full request processing',ALL_RULES+r'''
+local corpus=require'test_payloads'
+for _,key in ipairs(RULE_NAMES) do
+    for _,sample in ipairs(corpus[key].legitimate) do
+        local payload=sample.payload
+        local uri,data,media,h='/',nil,nil,{accept='application/json'}
+        if sample.pos=='uri' then uri=payload:sub(1,1)=='/' and payload or '/?'..payload
+        elseif sample.pos=='body' then
+            data=payload
+            if payload:sub(1,1)=='{' then media='application/json' end
+        else h[sample.pos]=payload end
+        local status=request(uri,data,media,h)
+        assert(status==200 and (not encoded or encoded.audit_only),key..': '..sample.note..' '..(encoded and encoded.attack_type or status))
+    end
+end
+assert(not counts:get('count_rule_hits') and not counts:get('count_reqDenyCount'))
+''')
+test('P1 repeated observations never accumulate IP score or attack counts',ALL_RULES+r'''
+local cases={
+    {'/orders',nil,nil,{['user-agent']='okhttp/4.12',accept='application/json'},'Bot'},
+    {'/auth?redirect_uri=https%3A%2F%2Fapp.example%2Fdone',nil,nil,nil,'SSRF'},
+    {'/exports/data.zip',nil,nil,nil,'Backup File'},
+    {'/form','__VIEWSTATE=example','application/x-www-form-urlencoded',nil,'Deserialization'},
+    {'/docs','--B\r\nContent-Disposition: form-data; name="file"; filename="invoice.xml"\r\n\r\n<invoice/>\r\n--B--\r\n','multipart/form-data; boundary=B',nil,'File Upload'},
+}
+for _,mode in ipairs({'protection','monitor'}) do
+    WAF_CONFIG.mode=mode
+    for _,c in ipairs(cases) do
+        for i=1,3 do
+            assert(request(c[1],c[2],c[3],c[4])==200,c[1])
+            assert(encoded and encoded.audit_kind=='suspicious' and encoded.action=='audit' and not encoded.request_data,c[1])
+            assert(encoded.rule_match.family==c[5] and encoded.audit_reason:find(c[5],1,true),c[1])
+        end
+    end
+end
+assert(counts:get('count_suspicious_requests')==#cases*6)
+assert(not counts:get('count_attack_vuln_total') and not counts:get('count_rule_hits'))
+local w=W:new();assert(not w:isBlockedIp() and not w.cache:cacheGet(w.key_possibly))
+WAF_CONFIG.suspicious_audit='off';WAF_CONFIG.business_audit='on'
+assert(request('/form','__VIEWSTATE=example','application/x-www-form-urlencoded')==200 and not encoded)
+''')
+test('P1 observed and scored matches resolve once per request',ALL_RULES+r'''
+local uri='/config.json?file=report.log'
+local h={['user-agent']='axios/1.7',accept='application/json'}
+WAF_CONFIG.mode='monitor'
+assert(request(uri,nil,nil,h)==200 and encoded.action=='monitor')
+assert(encoded.rule_hits==2 and encoded.rule_match.family=='Backup File' and encoded.rule_match.confidence==3)
+assert(encoded.rule_match.position=='uri' and encoded.other_rules[1].family=='Sensitive File Exposure')
+assert(counts:get('count_attack_vuln_total')==1 and counts:get('count_rule_hits')==2)
+assert(not counts:get('count_suspicious_requests') and not counts:get('count_reqDenyCount'))
+WAF_CONFIG.mode='protection'
+assert(request(uri,nil,nil,h)==403 and encoded.action=='block')
+assert(counts:get('count_attack_vuln_total')==2 and counts:get('count_reqDenyCount')==1)
+assert(counts:get('hourly_rule_hits')==4)
+local oldFiles=require'localFile'.getFiles
+require'localFile'.getFiles=function() return {} end
+local stats=require'api'.getStats('hour')
+require'localFile'.getFiles=oldFiles
+assert(stats.rule_hits==4 and stats.vuln_requests==2 and stats.blocked_requests==1)
+''')
+test('P1 later scoring rule wins over observation in same family',ALL_RULES+r'''
+WAF_CONFIG.possibly_count=3
+local uri='/files/data.zip?name=note.php~'
+assert(request(uri)==200 and encoded.action=='allow' and encoded.rule_match.confidence==2)
+assert(request(uri)==403 and encoded.action=='block' and encoded.rule_hits==1)
+assert(not counts:get('count_suspicious_requests') and counts:get('count_rule_hits')==2)
+''')
 test('P2 failed list reload retains old state',"BLACK_IP_SET['203.0.113.9']=true;CURRENT_PATH='/tmp/nonexistent-waf-directory/';ngx.shared.nova_waf:set(WAF_LISTS_VERSION_KEY,1);ensure_lists_fresh();assert(BLACK_IP_SET['203.0.113.9'])")
 test('P2 failed configuration transaction rolls back',"local before=WAF_CONFIG;CURRENT_PATH='/tmp/nonexistent-waf-directory/';local ok=reload_waf_transaction();assert(not ok and WAF_CONFIG==before)")
 test('P2 config reload broadcasts without executing a shell',"local original=os.execute;os.execute=function()error('shell must not run')end;local ok,err=require'api'.reloadConfig();os.execute=original;assert(ok,err);assert(ngx.shared.nova_waf:get('__waf_config_version'))")

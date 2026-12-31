@@ -52,7 +52,8 @@ local _M = {
             confidence = 3
         },
         {
-            pattern = [[(?:/etc/passwd|/etc/shadow|/etc/hosts|/var/log/|/tmp/|/home/)]],
+            -- /home/ 和 /tmp/ 也是常见业务路由，不以目录名推断命令执行。
+            pattern = [[(?:/etc/(?:passwd|shadow|hosts)\b|/var/log/)]],
             name = "Common Linux Files",
             confidence = 2
         },

@@ -77,11 +77,95 @@ local function parameters(s)
 end
 _M.parameters = parameters
 
+function _M.media_type(content_type)
+    if type(content_type) ~= 'string' then return '' end
+    local media = content_type:match('^%s*([^;]*)')
+    return media:match('^(.-)%s*$'):lower()
+end
+
+-- 仅识别容器，不展开压缩数据或执行文档内容。偏移量以文件起点为零。
+local function le16(s, offset)
+    local a,b = s:byte(offset+1, offset+2)
+    return a + b*256
+end
+local function le32(s, offset)
+    return le16(s, offset) + le16(s, offset+2)*65536
+end
+
+local function compoundDocument(s)
+    if #s < 1536 or s:sub(1,8) ~= '\208\207\017\224\161\177\026\225' then return false end
+    local version, shift = le16(s,26), le16(s,30)
+    if not ((version == 3 and shift == 9) or (version == 4 and shift == 12)) then return false end
+    local sector = 2^shift
+    local directory = (le32(s,48)+1)*sector
+    return le16(s,28) == 65534 and le16(s,32) == 6 and #s % sector == 0
+        and le32(s,44) > 0 and directory+sector <= #s and s:byte(directory+67) == 5
+end
+
+local officeParts = {
+    ['xl/workbook.xml'] = 'xlsx', ['word/document.xml'] = 'docx', ['ppt/presentation.xml'] = 'pptx',
+}
+local function officePackage(s)
+    if #s < 98 or s:sub(1,4) ~= 'PK\003\004' then return end
+    -- 只遍历有界中央目录，不在压缩内容中搜索文件名。非标准或 ZIP64 包回到普通检测。
+    local last = #s-22
+    if s:sub(last+1,last+4) ~= 'PK\005\006' or le16(s,last+20) ~= 0 then return end
+    local count, pos = le16(s,last+10), le32(s,last+16)
+    if count < 2 or count > 4096 or pos+le32(s,last+12) ~= last then return end
+    local directory = pos
+    local manifest, kind
+    for _=1,count do
+        if pos+46 > last or s:sub(pos+1,pos+4) ~= 'PK\001\002' then return end
+        local size = le16(s,pos+28)
+        local offset = le32(s,pos+42)
+        if offset+30+size > directory or s:sub(offset+1,offset+4) ~= 'PK\003\004' then return end
+        if le16(s,offset+26) ~= size or offset+30+size+le16(s,offset+28)+le32(s,pos+20) > directory then return end
+        if size <= 32 then
+            local name = s:sub(pos+47,pos+46+size)
+            if name ~= s:sub(offset+31,offset+30+size) then return end
+            if name == '[Content_Types].xml' then manifest = true end
+            kind = officeParts[name] or kind
+        end
+        pos = pos+46+size+le16(s,pos+30)+le16(s,pos+32)
+    end
+    if pos == last and manifest then return kind end
+end
+
+local binaryMedia = {
+    ['application/octet-stream'] = 'auto',
+    ['application/vnd.ms-excel'] = 'ole', ['application/msword'] = 'ole',
+    ['application/vnd.ms-powerpoint'] = 'ole',
+    ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'] = 'xlsx',
+    ['application/vnd.openxmlformats-officedocument.wordprocessingml.document'] = 'docx',
+    ['application/vnd.openxmlformats-officedocument.presentationml.presentation'] = 'pptx',
+    ['application/pdf'] = 'pdf',
+}
+
+function _M.is_binary_upload(body, media)
+    local expected = binaryMedia[media]
+    if not expected or #body == 0 then return false end
+    local kind
+    local first = body:byte(1)
+    if first == 208 and compoundDocument(body) then
+        kind = 'ole'
+    elseif first == 80 then
+        kind = officePackage(body)
+    elseif first == 37 and body:find('^%%PDF%-[12]%.%d[\r\n]') then
+        local xref = tonumber(body:match('startxref%s+(%d+)%s+%%%%EOF%s*$', math.max(1,#body-1023)))
+        if xref and xref > 0 and xref < #body then
+            local entry = body:sub(xref+1,xref+64)
+            if entry:find('^xref%s') or entry:find('^%d+%s+%d+%s+obj%s') then kind = 'pdf' end
+        end
+    end
+    return kind ~= nil and (expected == 'auto' or expected == kind)
+end
+
+_M.FILE_LIMIT_ERROR = 'file scan limit exceeded'
+
 -- Returns visible metadata/fields, complete bounded file bodies, error.
 function _M.multipart(body, content_type, file_limit)
     if type(body) ~= 'string' then return nil,nil,'invalid body' end
-    local media = type(content_type)=='string' and content_type:match('^%s*([^;]+)') or ''
-    if not media or media:lower():match('^%s*(.-)%s*$') ~= 'multipart/form-data' then return body,{} end
+    if _M.media_type(content_type) ~= 'multipart/form-data' then return body,{} end
     local _, params=parameters(content_type)
     local boundary=params and params.boundary
     if not boundary or #boundary<1 or #boundary>70 or boundary:find('[%c]') then return nil,nil,'invalid multipart boundary' end
@@ -119,16 +203,15 @@ function _M.multipart(body, content_type, file_limit)
             next_at=body:find('\r\n'..delim,next_at+2,true)
         end
         if not next_at then return nil,nil,'missing final multipart delimiter' end
-        local content=body:sub(start,next_at-1)
         visible[#visible+1]=head..'\r\n\r\n'
         if p.filename~=nil or p['filename*']~=nil then
+            if next_at-start>file_limit then return nil,nil,_M.FILE_LIMIT_ERROR end
             -- Canonical metadata prevents whitespace/casing in MIME parameters hiding extensions.
             if p.filename~=nil then visible[#visible+1]='filename="'..p.filename..'"\r\n' end
             if p['filename*']~=nil then visible[#visible+1]='filename*='..p['filename*']..'\r\n' end
-            if #content>file_limit then return nil,nil,'file scan limit exceeded' end
-            files[#files+1]=content
+            files[#files+1]=body:sub(start,next_at-1)
         else
-            visible[#visible+1]=content
+            visible[#visible+1]=body:sub(start,next_at-1)
         end
         visible[#visible+1]='\r\n'
         pos=next_at+2

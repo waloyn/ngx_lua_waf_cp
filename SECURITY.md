@@ -69,7 +69,8 @@ file_scan_max_size = 5242880
 - 原本的 50 MiB 默认限制曾收紧为 1 MiB；本项目按上传业务调整到 5 MiB。大文件上传仍需独立隔离上传服务与扫描器；单纯提高 `body_max_size` 不会提高 `scan_max_size`，`client_max_body_size` 也必须同步。
 - multipart 必须是明确的 CRLF 分段结构；重复参数、畸形段头、缺失结束分隔符、过多段拒绝处理。为减少解析差异，非空 preamble/epilogue 不支持。
 - 普通字段及文件元数据参与通用规则；完整有界文件正文参与专用 upload 规则。二进制正文不会套用所有通用 SQL/命令规则，避免随机字节误报，但也不构成杀毒/完整文件安全保证。
-- JSON 按解码后的键和值检测，包括 Unicode 转义。限制 16 层嵌套、2048 个访问节点；原文保留为补充扫描。
+- 直接上传 Office 或 PDF 时需同时符合媒体类型与结构特征。仅检查 OLE 头部和根目录、标准 Office ZIP 的目录与主部件、PDF 文件头及尾部交叉引用；不解压、不验证宏或文档语义。ZIP64、带注释或超过 4096 个目录项的包不走 Office 文件识别。识别出的上传请求只在正文日志中保留字节数，不保存文件片段。
+- JSON 按解码后的键名和字符串值逐项检测，包括 Unicode 转义。限制 16 层嵌套、2048 个访问节点。
 - Nginx 层仍需配置 `client_max_body_size`、body/header 超时和连接限额，Lua 的有界回读不能阻止 Nginx 先接收/落盘整个请求体。
 - `/_waf_challenge/verify` 独立限制 4096 字节及每 IP 10 秒 20 次验证。建议为该精确 location 配置 `client_max_body_size 4k`，保持继承 WAF 的 access handler；不要通过覆盖 access handler 让该入口绕过验证。
 
@@ -113,6 +114,7 @@ return _M
 - 日志持久化前对 body/query 中的凭证字段脱敏（表单、multipart、JSON、XML；含 session/csrf/api_key 等），请求头排除 Cookie/Authorization/token/secret/key/session/csrf；不会记录完整原始凭证。
 - `monitor` 与 `protection` 都支持 `Request Audited`（`audit_only=true`）。可疑访问默认开启，普通业务写入默认关闭。两类审计不留正文、查询串或其他请求头，仅可疑访问额外保留 UA；不进入攻击统计和攻击日志聚合。按 IP、类别节流不影响可疑访问计数。
 - 检测、拒绝和挑战各自记录；一次拒绝只计一次，monitor 检测不凭空变成拦截数。攻击分类从规则族名产生，不依赖 URI 子串。
+- `action="audit"` 只提供观察依据，不参与 IP 累计；其余评分项仍继续检测。规则攻击按请求统计，评分规则命中次数另计。仅凭客户端类型或文件类型不能判断内容是否安全，服务端仍需执行鉴权、回调目标和上传内容校验。
 - 日志 API/仪表盘的历史日志分析改为有界尾读：每文件最多 256 KiB、每请求最多 4 MiB/64 个文件/10,000 条记录。这是近期日志采样，不代表全历史精确聚合；准确长期统计应使用共享计数归档或外部日志系统。
 
 ## 7. 回归与验证边界
@@ -137,6 +139,6 @@ python3 tools/test_native.py --nginx /usr/sbin/nginx \
 
 该脚本默认针对 Debian 动态模块路径，使用临时业务副本、随机回环端口和两个 worker，退出时停止实例并删除临时目录。测试专用 `/_test/` endpoint 只存在于生成的临时配置，绝不能加入生产配置。
 
-本次修复后的离线回归：**46 项安全回归、12 项挑战测试通过**；规则基准维持攻击 116/116 命中、良性 0/45 误报（激活覆盖率 98/201）。真实 Nginx/OpenResty 原生集成测试需在 Linux 环境用 `tools/test_native.py` 执行。
+规则基准只度量单模块匹配，`tools/test_security.py` 另对合法业务样本做全规则请求回归。真实 Nginx/OpenResty 原生集成测试需在 Linux 环境用 `tools/test_native.py` 执行。
 
 上线前仍应在实际 OpenResty 版本和目标 OS 上验证并发资源预算、长时间窗口恢复、上传误报及部署配置。Windows 的 `MoveFileExA` 原子替换分支尚未在目标机验证，配置路径建议 ASCII。

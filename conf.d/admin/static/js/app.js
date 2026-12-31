@@ -134,6 +134,7 @@ createApp({
             dashboardStats: {
                 totalRequests: 0,
                 suspiciousRequests: 0,
+                ruleHits: 0,
                 blockedRequests: 0,
                 vulnRequests: 0,
                 ccRequests: 0,
@@ -338,6 +339,9 @@ createApp({
                 location: obj.location || raw.ip_location || '未知',
                 audit: this.isAuditLog(raw),
                 reason: raw.audit_reason,
+                rule: raw.rule_match,
+                hits: raw.rule_hits,
+                disposition: raw.action ? this.getAttackDisposition(obj).label : '',
                 attackType: this.isAuditLog(raw) ? (raw.category_name || '审计留档') : (obj.attack_type || obj.type || raw.category_name || raw.attack_type || '安全事件'),
                 host: obj.host || headers.host || raw.host || '-',
                 method: obj.method || raw.http_method || 'GET',
@@ -596,6 +600,9 @@ createApp({
             if (raw.audit_only === true || attack.audit_only === true || attack.attack_type === 'Request Audited') {
                 return { label: '审计留档', cls: 'bg-sky-100 text-sky-800' };
             }
+            if (raw.action === 'monitor') return { label: '监控记录', cls: 'bg-sky-100 text-sky-800' };
+            if (raw.action === 'allow') return { label: '计分放行', cls: 'bg-amber-100 text-amber-800' };
+            if (raw.action === 'block') return { label: '403 阻断', cls: 'bg-rose-100 text-rose-800' };
             const t = String(attack.attack_type || attack.type || attack.category || '');
             if (t.includes('人机') || raw.action === 'challenge') {
                 return { label: '人机挑战', cls: 'bg-amber-100 text-amber-800' };
@@ -733,6 +740,7 @@ createApp({
 
                 this.dashboardStats.totalRequests = totalReq;
                 this.dashboardStats.suspiciousRequests = Number(stats.suspicious_requests) || 0;
+                this.dashboardStats.ruleHits = Number(stats.rule_hits) || 0;
                 this.dashboardStats.blockedRequests = blockedReq;
                 this.dashboardStats.vulnRequests = vulnReq;
                 this.dashboardStats.ccRequests = ccReq;
@@ -1429,7 +1437,7 @@ createApp({
             }
         },
         viewAttackDetail(attack) {
-            this.modal.title = `拦截事件明细 [${attack.attack_type || attack.type || attack.raw_type || attack.rule || '高危攻击'}]`;
+            this.modal.title = `安全事件明细 [${attack.attack_type || attack.type || attack.raw_type || attack.rule || '安全事件'}]`;
             this.modal.content = JSON.stringify(attack, null, 2);
             this.modal.type = 'log';
             this.modal.rawObject = attack;

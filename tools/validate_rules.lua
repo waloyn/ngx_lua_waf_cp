@@ -1,5 +1,5 @@
 -- WAF 规则离线校验工具
--- 检查 rules/*.lua 的：文件可加载性、pattern 编译、position 合法性
+-- 使用线上纯数据加载器校验全部规则及其处置策略。
 -- 用法：perl -x E:/WebSite/openresty/resty tools/validate_rules.lua [waf根目录]
 -- 退出码：0 全部通过；1 存在错误
 -- 背景：2026-11-03 审查发现 upload.lua 10 条规则因 Lua 长字符串截断导致正则编译失败、
@@ -78,12 +78,13 @@ end
 
 local say = make_say()
 
-if type(ngx) ~= "table" or type(ngx.re) ~= "table" or type(ngx.re.find) ~= "function" then
+if type(ngx) ~= "table" or type(ngx.re) ~= "table" or type(ngx.re.match) ~= "function" then
     say("错误：需要在 OpenResty resty 环境中运行（ngx.re 不可用）")
     os.exit(1)
 end
 
-local VALID_POSITIONS = { uri = true, body = true, cookie = true, ["user-agent"] = true, headers = true }
+package.path = BASE .. 'utils/?.lua;' .. package.path
+local loader = require 'rule_loader'
 
 local function list_rule_files(dir)
     local files = {}
@@ -101,84 +102,23 @@ local function list_rule_files(dir)
     return files
 end
 
-local errors, warnings, total = 0, 0, 0
-
-local function report(file, n, file_errors, file_warnings, details)
-    if file_errors == 0 and file_warnings == 0 then
-        say(string.format("[ OK ] %s: %d 条规则", file, n))
-        return
-    end
-
-    local tag = file_errors > 0 and "FAIL" or "WARN"
-    if n then
-        say(string.format("[%s] %s: %d 条规则，错误 %d，警告 %d",
-            tag, file, n, file_errors, file_warnings))
+local errors, total = 0, 0
+local files = list_rule_files(BASE .. 'rules/')
+if #files == 0 then
+    say('错误：未找到规则文件')
+    os.exit(1)
+end
+for _, file in ipairs(files) do
+    local mod, err = loader.read(BASE .. 'rules/' .. file)
+    if mod then
+        total = total + #mod.rules
+        say(string.format('[ OK ] %s: %d 条规则', file, #mod.rules))
     else
-        say(string.format("[%s] %s", tag, file))
-    end
-    for _, msg in ipairs(details) do
-        say("  " .. msg)
+        errors = errors + 1
+        say(string.format('[FAIL] %s: %s', file, err))
     end
 end
-
-for _, file in ipairs(list_rule_files(BASE .. "rules/")) do
-    local file_errors, file_warnings = 0, 0
-    local details = {}
-    local chunk, lerr = loadfile(BASE .. "rules/" .. file)
-    if not chunk then
-        file_errors = file_errors + 1
-        details[#details + 1] = "无法加载: " .. tostring(lerr)
-        report(file, nil, file_errors, file_warnings, details)
-    else
-        local ok, mod = pcall(chunk)
-        if not ok or type(mod) ~= "table" then
-            file_errors = file_errors + 1
-            details[#details + 1] = "加载异常: " .. tostring(mod)
-            report(file, nil, file_errors, file_warnings, details)
-        elseif type(mod.rules) ~= "table" then
-            file_errors = file_errors + 1
-            details[#details + 1] = "rules 字段缺失或不是 table"
-            report(file, nil, file_errors, file_warnings, details)
-        else
-            for part in string.gmatch(tostring(mod.position or ""), "([^,]+)") do
-                part = part:match("^%s*(.-)%s*$"):lower()
-                if not VALID_POSITIONS[part] then
-                    file_warnings = file_warnings + 1
-                    details[#details + 1] = string.format("未知 position '%s'（该规则将静默失效）", part)
-                end
-            end
-
-            local n = 0
-            for i, item in ipairs(mod.rules) do
-                n = n + 1
-                if type(item) ~= "table" then
-                    file_errors = file_errors + 1
-                    details[#details + 1] = string.format("#%d: 规则项不是 table", i)
-                else
-                    local p = tostring(item.pattern or ""):match("^%s*(.-)%s*$")
-                    if p == "" then
-                        file_errors = file_errors + 1
-                        details[#details + 1] = string.format("#%d (%s): pattern 为空", i, tostring(item.name))
-                    else
-                        local _, _, rerr = ngx.re.find("validate", p, "isjo")
-                        if rerr then
-                            file_errors = file_errors + 1
-                            details[#details + 1] = string.format("#%d (%s): 编译失败: %s", i, tostring(item.name), tostring(rerr))
-                        end
-                    end
-                end
-            end
-
-            total = total + n
-            report(file, n, file_errors, file_warnings, details)
-        end
-    end
-
-    errors = errors + file_errors
-    warnings = warnings + file_warnings
-end
-
-say(string.format("\n合计 %d 条规则：错误 %d，警告 %d", total, errors, warnings))
+say(string.format('\n合计 %d 条规则：错误 %d', total, errors))
 if errors > 0 then
     os.exit(1)
 end

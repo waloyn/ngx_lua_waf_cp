@@ -186,50 +186,29 @@ if opt_file then
 end
 
 -- 加载并编译 rules
+local loader = require 'rule_loader'
 local rule_modules = {}
 local total_rules_count = 0
 
 for _, file in ipairs(list_rule_files(BASE .. "rules/")) do
     local mod_key = file:match("^([%w_]+)%.lua$")
     if mod_key and (not opt_type or opt_type == mod_key) then
-        local chunk, lerr = loadfile(BASE .. "rules/" .. file)
-        if chunk then
-            local ok, mod = pcall(chunk)
-            if ok and type(mod) == "table" and type(mod.rules) == "table" then
-                local positions = {}
-                for part in string.gmatch(tostring(mod.position or ""), "([^,]+)") do
-                    part = part:match("^%s*(.-)%s*$"):lower()
-                    if part ~= "" then table.insert(positions, part) end
-                end
-
-                local items = {}
-                for i, r in ipairs(mod.rules) do
-                    local pat = tostring(r.pattern or ""):match("^%s*(.-)%s*$")
-                    items[i] = {
-                        index = i,
-                        name = r.name or ("Rule #" .. i),
-                        pattern = pat,
-                        confidence = tonumber(r.confidence) or 1,
-                        hit_count = 0,
-                        hit_samples = {}
-                    }
-                    total_rules_count = total_rules_count + 1
-                end
-
-                rule_modules[mod_key] = {
-                    file = file,
-                    name = mod.name or mod_key,
-                    desc = mod.desc or "",
-                    level = mod.level or "medium",
-                    positions = positions,
-                    rules = items
-                }
-            end
+        local mod = assert(loader.read(BASE .. 'rules/' .. file))
+        mod.file = file
+        mod.name = mod.name or mod_key
+        mod.positions = {}
+        for part in mod.position:gmatch('[^,]+') do
+            table.insert(mod.positions, (part:match('^%s*(.-)%s*$'):lower()))
         end
+        for i, r in ipairs(mod.rules) do
+            r.index, r.hit_count, r.hit_samples = i, 0, {}
+            total_rules_count = total_rules_count + 1
+        end
+        rule_modules[mod_key] = mod
     end
 end
 
--- 构造测试上下文 checkData（严格与 waf.lua 对齐）
+-- 单模块文本匹配；完整请求解析和跨模块处置由 test_security.py 覆盖。
 local function build_check_data(pos_target, payload)
     local checkData = {}
     local pos = (pos_target or "uri"):lower()
@@ -272,11 +251,14 @@ local function match_module_rules(mod, checkData, sample, is_attack)
                             is_attack = is_attack,
                             payload = sample.payload
                         })
-                        table.insert(hits, {
-                            rule_name = r.name,
-                            pos = hit_pos,
-                            confidence = r.confidence
-                        })
+                        -- 仅观察的命中计入激活覆盖度，不作为攻击检出或业务误报。
+                        if r.action ~= 'audit' then
+                            table.insert(hits, {
+                                rule_name = r.name,
+                                pos = hit_pos,
+                                confidence = r.confidence
+                            })
+                        end
                     end
                 end
             end

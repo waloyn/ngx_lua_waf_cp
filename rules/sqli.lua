@@ -11,7 +11,7 @@ local _M = {
       confidence = 3
     },
     {
-      pattern = [[ select\s+\S+.*?\s+limit\s+\d+ ]],
+      pattern = [[ \bselect\s+\S+.*?\s+limit\s+\d+ ]],
       name = "Select-Limit Statement",
       confidence = 3
     },
@@ -56,7 +56,7 @@ local _M = {
       confidence = 2
     },
     {
-      pattern = [[ ORDER\s+BY\s+\d+ ]],
+      pattern = [[ \bORDER\s+BY\s+\d+ ]],
       name = "Order By Column Number Probe",
       confidence = 2
     },

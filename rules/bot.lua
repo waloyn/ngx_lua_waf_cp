@@ -7,6 +7,7 @@ local _M = {
         {
             pattern = [[ user-agent:\s*(?:go-http|curl|wget|python-requests|libwww-perl|httpclient|python-urllib|http_request|java|scrapy|php|node\.js|mechanize|axios|httpie|okhttp|lua-resty-http|Go-http-client|Jakarta|Apache-HttpClient|libcurl|python-httpx|python-tornado|guzzlehttp|httplib2|perseus|resty|simplepie|typhoeus|aiohttp|http\.client|http\.request|Net::HTTP|HTTPie|PycURL|Requests|httplib|Mechanize|Scrapy|LWP::Simple|RestClient|async-http-client|got|ky|superagent|undici)(?![a-zA-Z0-9]) ]],
             name = "HTTP Client Library",
+            action = "audit",
             confidence = 1
         },
         {
@@ -32,12 +33,14 @@ local _M = {
         {
             pattern = [[ user-agent:\s*(?:semrush|ahref|mj12|dotbot|petalbot|baiduspider|yandex|sogou|exabot|gigabot|msnbot|teoma|askjeeves|blexbot|seokicks|sistrix|majestic)(?![a-zA-Z0-9]) ]],
             name = "SEO Crawler",
+            action = "audit",
             confidence = 1
         },
         {
             -- 不使用裸 \bbot\b / \bspider\b：会命中 Googlebot UA 中的 "bot.html"（+http://www.google.com/bot.html）
             pattern = [[ user-agent:\s*(?:bot|spider|crawler|scraper|harvest|grab|fetch|extract|collect|download)(?![a-zA-Z0-9]) ]],
             name = "Generic Bot Keyword",
+            action = "audit",
             confidence = 1
         },
         {

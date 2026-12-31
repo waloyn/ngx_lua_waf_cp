@@ -284,8 +284,8 @@ local function mergeStatKey(stats, ip_counts, attacker_ip_counts, vuln_ip_counts
         return
     end
 
-    if sub_key == "suspicious_requests" then
-        stats.suspicious_requests = stats.suspicious_requests + val
+    if sub_key == "suspicious_requests" or sub_key == "rule_hits" then
+        stats[sub_key] = stats[sub_key] + val
         return
     end
 
@@ -738,6 +738,7 @@ function _M.getStats(period)
     local stats = {
         total_requests = 0,
         suspicious_requests = 0,
+        rule_hits = 0,
         blocked_requests = 0,
         vuln_requests = 0,
         cc_requests = 0,

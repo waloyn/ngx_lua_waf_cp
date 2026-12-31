@@ -12,7 +12,7 @@ local _M = {
         },
         {
           -- 原分支 /api(?:...|/v2/api-docs) 使 /v2/api-docs 不可达；拆出为独立分支并补 /v3/api-docs
-          pattern = [[ (?:/api/(?:index\.html|swagger-ui\.html)|/v2/api-docs|/v3/api-docs) ]],
+          pattern = [[ (?:/api/(?:index\.html|swagger-ui\.html)|/v[23]/api-docs(?:\.yaml)?)(?=[\s/"'?#]|$) ]],
           name = "API Documentation Access",
           confidence = 2
         },
@@ -27,7 +27,7 @@ local _M = {
           confidence = 3
         },
         {
-          pattern = [[ /swagger-ui ]],
+          pattern = [[ /swagger-ui(?:\.html)?(?=[\s/"'?#]|$) ]],
           name = "Swagger UI Path Access",
           confidence = 2
         },

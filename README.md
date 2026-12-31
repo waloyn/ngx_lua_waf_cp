@@ -158,8 +158,8 @@ off         # 关闭模式 - WAF完全关闭
 
 #### 评分机制
 - **置信度等级**: 1(低) / 2(中) / 3(高)
-- **累计评分**: 多次疑似攻击累加置信度
-- **阈值触发**: 超过配置阈值后拦截
+- **累计评分**: 防护模式下按 IP 累加评分规则的置信度，观察项不加分
+- **阈值触发**: 达到配置阈值后拦截；监控模式仅记录检测结果
 
 #### 配置参数
 ```
@@ -173,9 +173,9 @@ block_timeout = 600       # IP封禁时长(秒)
 ### 5. 动态封禁策略
 
 #### 封禁逻辑
-1. 检测到疑似攻击 → 累加置信度
-2. 置信度超过阈值 → 记录攻击次数
-3. 攻击次数超过阈值 → 封禁IP
+1. 命中评分规则 → 累加置信度
+2. 置信度达到阈值 → 记录一次应拦截的攻击请求
+3. 攻击次数达到阈值 → 封禁 IP
 4. 重复攻击 → 延长封禁时间(倍数增长)
 
 #### 封禁时长计算
@@ -268,7 +268,8 @@ local normalized = decoder.unescape(input, max_decode_count)
         {
             pattern = "正则表达式",
             name = "特征名称",
-            confidence = 3  -- 置信度
+            confidence = 3,  -- 置信度，整数 1–3
+            action = "score" -- 默认计分，audit 只观察
         }
     }
 }
@@ -277,18 +278,15 @@ local normalized = decoder.unescape(input, max_decode_count)
 #### 数据格式与 position 约定
 - `position` 合法取值: **`uri` / `body` / `cookie` / `user-agent` / `headers`**，未知值拒绝加载。
 - 规则文件仅支持纯数据表（`return {...}` 或 `local _M = {...}; return _M`）；禁止函数、条件、循环和任意 Lua 执行。
-- 引擎在 access 阶段把待检测数据拼为带前缀的字符串入 `checkData`:
-  - `"uri: <decoded_uri>"`
-  - `"body: <decoded_body>"`
-  - `"<header_name>: <decoded_value>"`(逐 header 值入,避免 join 后跨值误命中)
-- 匹配前先用 `data:sub(1, #p) == p` 做前缀过滤,命中再走 `ngx.re.match(data, pattern, "isjo")`。
-- 规则文件由 `init_by_lua_file` 阶段一次性加载: pattern trim、positions 切分,引擎自身派生独立结构,不写回规则对象。
+- 按输入位置匹配。URI 包含查询串；请求头按每个值单独扫描，格式为 `名称: 值`。JSON 按解码后的键名和字符串值逐项扫描，上传文件内容单独应用上传规则。
+- POST、PUT、PATCH 直接上传 XLS、DOC、PPT、XLSX、DOCX、PPTX 或 PDF 时，请使用对应的标准媒体类型或 `application/octet-stream`。WAF 同时核对文档容器结构，不以扩展名决定检测方式。无法识别或类型不符时继续按普通请求正文检测。
+- 识别出的直传文件与 multipart 文件都按原始字节应用上传规则；URI、请求头、文件名及普通表单字段仍接受检测。单文件超过 `file_scan_max_size` 时，防护模式返回 413，监控模式仅记录；请求总大小和 Nginx 上限仍独立生效。
 
 #### 匹配流程
-1. 遍历 checkData(uri / 各 header / body)
-2. 对每条 data: 遍历 RULE_FILES → 命中 position 前缀 → 遍历 pattern 列表
-3. 命中 → 累加置信度(`possibly`)
-4. 累计置信度/攻击次数超阈值 → 封禁 IP
+1. `action="audit"` 只产生可疑访问候选，不增加攻击计数或 IP 分数，不中断其他规则检测。通用 HTTP 客户端、常规外部跳转参数、部分通用压缩包名、ViewState 字段和 XML 类文件扩展名按此处理。CC、行为检测和其他评分规则仍独立生效。
+2. `action="score"`（默认）按每个输入、每个规则族取首个评分命中。一次请求累加各次命中的置信度，按最高置信度的主规则分类，仅统计一次规则攻击请求。`level` 是分类信息，不代替 `confidence` 决定处置。
+3. 仪表盘 `rule_hits` 为评分规则命中次数，不含观察项。日志 `rule_match` 标明主规则、位置、等级和置信度，`other_rules` 在日志预算内最多保留四项附加命中。`action` 区分审计、监控记录、计分放行与阻断。
+4. 仅有观察项时遵循可疑访问审计开关和节流。关闭审计不会把观察项改为计分项。管理文档、敏感配置、内部资源访问仍按站点保护规则处理。
 
 ### 3. 缓存机制
 
@@ -562,20 +560,12 @@ statistics = "on"         # 统计功能
   ```bash
   perl -x E:/WebSite/openresty/resty tools/validate_rules.lua
   ```
-- **输出样例**:
-  ```text
-  [ OK ] backup.lua: 5 条规则
-  [ OK ] bot.lua: 9 条规则
-  [ OK ] cmd.lua: 19 条规则
-  [ OK ] deserialize.lua: 18 条规则
-  ...
-  合计 201 条规则：错误 0，警告 0
-  ```
+- **结果**：逐文件显示规则数量或校验错误，使用与线上相同的纯数据加载器校验 `action`、`confidence` 和正则。
 
 ### 2. 命中率与覆盖度基准测试 (`test_rule_hit_rate.lua`)
 
 - **功能**: 对照基准测试用例库，全自动化测试 WAF 各模块的**攻击样本检出率 (TP)**、**良性样本误报率 (FP)** 以及**规则激活覆盖率 (Rule Coverage)**，并自动审计与列举 0 命中的规则盲区。
-- **特性**: 严格对齐 `waf.lua` 的检测数据结构（`checkData` 与 `position` 前缀过滤），支持参数过滤与外部用例扩展。
+- **范围**：单模块文本匹配，观察项只计入激活覆盖度，不算攻击检出或误报。支持参数过滤与外部用例扩展。
 - **常用选项**:
   - `-h, --help`: 显示帮助信息
   - `--type <name>`: 仅测试指定分类规则（例如 `--type sqli`、`--type cmd`）
@@ -593,10 +583,7 @@ statistics = "on"         # 统计功能
   # 仅查看未覆盖规则盲区
   perl -x E:/WebSite/openresty/resty tools/test_rule_hit_rate.lua --uncovered
   ```
-- **测试指标与表现**:
-  - **总规则数**: 201 条规则（涵盖 16 个防护分类）
-  - **攻击检出率 (TP)**: 100.0% (116/116)
-  - **良性误报数 (FP)**: 0 (0/45)
+- **业务回归**：`tools/test_security.py` 将合法样本送入启用全部规则的请求处理链，并覆盖 JSON 键值、连续观察、跨模块计数、日志及最终处置。模块命中率不等于线上请求阻断率。
 
 ### 3. 测试用例库 (`test_payloads.lua`)
 

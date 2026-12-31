@@ -49,6 +49,7 @@ local _M = {
         {
             pattern = [=[filename=["'][^"']*\.(svg|xml|xsl|xslt|xsd|dtd)(?:["']|[;"][^"']*["'])]=],
             name = "XML-based File Upload",
+            action = "audit",
             confidence = 1
         },
         {

@@ -116,9 +116,16 @@ function _M.parse(code)
     for _,item in ipairs(result.rules) do
         if type(item)~='table' or type(item.pattern)~='string' or #item.pattern==0 or #item.pattern>8192
             or type(item.name)~='string' or #item.name>256 then return nil,'invalid rule item' end
-        local confidence=tonumber(item.confidence) or 1
-        if confidence<1 or confidence>3 then return nil,'invalid confidence' end
+        if item.action ~= nil and item.action ~= 'audit' and item.action ~= 'score' then
+            return nil,'invalid rule action'
+        end
+        local confidence = item.confidence == nil and 1 or tonumber(item.confidence)
+        if not confidence or confidence < 1 or confidence > 3 or confidence ~= math.floor(confidence) then
+            return nil,'invalid confidence'
+        end
+        item.confidence = confidence
         item.pattern=item.pattern:match('^%s*(.-)%s*$')
+        if item.pattern == '' then return nil,'empty rule pattern' end
         local _,err=ngx.re.match('',item.pattern,'isjo')
         if err then return nil,'invalid regex: '..err end
     end

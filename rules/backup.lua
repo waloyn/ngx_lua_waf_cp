@@ -6,15 +6,21 @@ local _M = {
     rules = {
         {
             pattern =
-            [[ \.(bak[0-9]*|backup[0-9]*|old[0-9]*|orig|copy|save|tmp|temp|swp[0-9]*|sql[0-9]*|db[0-9]*|sqlite[0-9]*|log[0-9]*|1|part|crdownload|dmp|~|\.~[0-9]*~|bak~|old~|tmp~)(?![\w.;/\\-]) ]],
+            [[ \.(bak[0-9]*|backup[0-9]*|old[0-9]*|orig|copy|save|tmp|temp|swp[0-9]*|sql[0-9]*|db[0-9]*|sqlite[0-9]*|log[0-9]*(?:\.\d+)?|part|crdownload|dmp|~|\.~[0-9]*~|bak~|old~|tmp~)(?![\w.;/\\-]) ]],
             name = "Common Backup and Temporary File Extensions",
             confidence = 3
         },
         {
             pattern =
-            [[ (backup|bak|old|www|root|site|web|archive|copy|stored|saved|temp|temporary|dump|data|test)[0-9]*\.(tar|gz|zip|rar|7z|tgz)(?![\w.;/\\-]) ]],
+            [[ (?:^|[/_.?&=-])(?:backup|bak|old|www|root|site|web|copy|stored|saved|temp|temporary|dump)[0-9]*\.(?:tar|gz|zip|rar|7z|tgz)(?![\w.;/\\-]) ]],
             name = "Unsecure Compressed Backup Files",
             confidence = 3
+        },
+        {
+            pattern = [[ (?:^|[/_.?&=-])(?:archive|data|test)[0-9]*\.(?:tar|gz|zip|rar|7z|tgz)(?![\w.;/\\-]) ]],
+            name = "Generic Archive Download",
+            action = "audit",
+            confidence = 1
         },
         {
             -- 允许 / 与 \- 但排除 . ：修复 /.git/config、/.svn/entries 漏检，同时避免 app.config.json、user.profile.png 误报；

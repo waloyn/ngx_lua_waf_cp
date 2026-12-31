@@ -41,9 +41,16 @@ local _M = {
       confidence = 2
     },
     {
-      pattern = [[ (?:url|uri|path|file|page|src|href|target|redirect|callback|next|return|goto|link|fetch|load|include)=(?:https?://|//|\\\\|file://|ftp://) ]],
-      name = "URL Parameter SSRF",
+      pattern = [[ (?:^|[?&;])(?:url|uri|path|file|page|src|href|target|redirect|callback|next|return|goto|link|fetch|load|include)=\\\\ ]],
+      name = "Network Share Parameter",
       confidence = 2
+    },
+    {
+      -- 公网回调和跳转参数本身不是攻击证据，地址及协议风险仍由独立规则检查。
+      pattern = [[ (?:^|[?&;])(?:url|uri|path|file|page|src|href|target|redirect(?:_uri|_url)?|callback|next|return|goto|link|fetch|load|include)=(?:https?:)?// ]],
+      name = "External URL Parameter",
+      action = "audit",
+      confidence = 1
     },
     {
       pattern = [[ @(?:127\.0\.0\.1|localhost|10\.\d|172\.(?:1[6-9]|2\d|3[01])|192\.168)(?::|/|$) ]],
@@ -51,7 +58,7 @@ local _M = {
       confidence = 3
     },
     {
-      pattern = [[ (?:\.internal|\.local|\.corp|\.lan|\.home|\.intranet|\.private)(?:/|:|$) ]],
+      pattern = [[ (?:^|[=/?&:\s]|@(?=[\w.-]+[:/]))(?:[\w-]+\.)+(?:internal|local|corp|lan|home|intranet|private)(?=[:/?#&\s]|$) ]],
       name = "Internal Domain Access",
       confidence = 2
     },

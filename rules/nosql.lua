@@ -37,11 +37,11 @@ local _M = {
             confidence = 1
         },
         -- Redis 注入。
-        -- 上下文约定（防误报）：无参数命令（FLUSHALL/SAVE/INFO 等）只允许出现在串首/行首（严格）；
+        -- 与常用 JSON 字段同名的无参命令要求行终止符，避免将独立的键或值当成协议命令。
         -- 带参数命令（CONFIG SET x、DEBUG SEGFAULT、SET k 0 0 5 等）才额外允许 / _ = ? & ; 前缀，
         -- 避免 ?action=stats、/api/version、/info 这类正常路径/参数命中。
         {
-            pattern = [[ (?:^|[\r\n])\s*(?:FLUSHALL(?:\s|$)|FLUSHDB(?:\s|$)|SHUTDOWN(?:\s|$)|BGSAVE(?:\s|$)|BGREWRITEAOF(?:\s|$)|SAVE(?=\s*[\r\n]|$))|(?:^|[\r\n]|[/_=?&;])\s*(?:EVAL\s+\S+|EVALSHA\s+\S+|SCRIPT\s+(?:LOAD|FLUSH|EXISTS|KILL)|CONFIG\s+(?:SET|GET)\s+(?:dir|dbfilename|requirepass|appendonly|appendfilename|save|maxmemory|maxmemory-policy|bind|port|logfile|slaveof|maxclients|protected-mode|rename-command|client-output-buffer-limit|replicaof)\b|CONFIG\s+(?:REWRITE|RESETSTAT)\b|DEBUG\s+(?:SEGFAULT|SLEEP|OBJECT|JMAP|SET-ACTIVE-EXPIRE)|SLAVEOF\s+\S+|REPLICAOF\s+\S+) ]],
+            pattern = [[ (?:^|[\r\n])\s*(?:FLUSHALL(?:\s|$)|FLUSHDB(?:\s|$)|SHUTDOWN(?:\s|$)|BGSAVE(?:\s|$)|BGREWRITEAOF(?:\s|$)|SAVE(?=[ \t]*[\r\n]))|(?:^|[\r\n]|[/_=?&;])\s*(?:EVAL\s+\S+|EVALSHA\s+\S+|SCRIPT\s+(?:LOAD|FLUSH|EXISTS|KILL)|CONFIG\s+(?:SET|GET)\s+(?:dir|dbfilename|requirepass|appendonly|appendfilename|save|maxmemory|maxmemory-policy|bind|port|logfile|slaveof|maxclients|protected-mode|rename-command|client-output-buffer-limit|replicaof)\b|CONFIG\s+(?:REWRITE|RESETSTAT)\b|DEBUG\s+(?:SEGFAULT|SLEEP|OBJECT|JMAP|SET-ACTIVE-EXPIRE)|SLAVEOF\s+\S+|REPLICAOF\s+\S+) ]],
             name = "Redis Dangerous Command",
             confidence = 3
         },
@@ -51,19 +51,19 @@ local _M = {
             confidence = 2
         },
         {
-            pattern = [[ (?:^|[\r\n])\s*(?:INFO(?=\s*[\r\n]|$)|MONITOR(?=\s*[\r\n]|$))|(?:^|[\r\n]|[/_=?&;])\s*(?:CLIENT\s+(?:LIST|KILL|GETNAME|SETNAME|PAUSE|REPLY|NO-EVICT|NO-TOUCH)|CLUSTER\s+(?:INFO|NODES|SLOTS|SHARDS|MYID|MEET|FORGET|REPLICATE)|SLOWLOG\s+(?:GET|LEN|RESET)|ACL\s+(?:WHOAMI|LIST|CAT|GETUSER|SETUSER|USERS)) ]],
+            pattern = [[ (?:^|[\r\n])\s*(?:INFO|MONITOR)(?=[ \t]*[\r\n])|(?:^|[\r\n]|[/_=?&;])\s*(?:CLIENT\s+(?:LIST|KILL|GETNAME|SETNAME|PAUSE|REPLY|NO-EVICT|NO-TOUCH)|CLUSTER\s+(?:INFO|NODES|SLOTS|SHARDS|MYID|MEET|FORGET|REPLICATE)|SLOWLOG\s+(?:GET|LEN|RESET)|ACL\s+(?:WHOAMI|LIST|CAT|GETUSER|SETUSER|USERS)) ]],
             name = "Redis Administrative Command",
             confidence = 2
         },
         -- Memcached 注入（无参数命令严格行首，带参数形态允许路径/参数前缀）
         {
-            pattern = [[ (?:^|[\r\n])\s*(?:stats(?=\s*[\r\n]|$)|version(?=\s*[\r\n]|$)|flush_all(?:\s|$)|quit(?=\s*[\r\n]|$))|(?:^|[\r\n]|[/_=?&;])\s*(?:set\s+\S+\s+\d+|add\s+\S+\s+\d+|replace\s+\S+\s+\d+|append\s+\S+\s+\d+|prepend\s+\S+\s+\d+|cas\s+\S+\s+\d+|delete\s+\S+|incr\s+\S+|decr\s+\S+|touch\s+\S+|slabs\s+(?:reassign|automove)|lru_crawler\s+\S+) ]],
+            pattern = [[ (?:^|[\r\n])\s*(?:(?:stats|version|quit)(?=[ \t]*[\r\n])|flush_all(?:\s|$))|(?:^|[\r\n]|[/_=?&;])\s*(?:set\s+\S+\s+\d+|add\s+\S+\s+\d+|replace\s+\S+\s+\d+|append\s+\S+\s+\d+|prepend\s+\S+\s+\d+|cas\s+\S+\s+\d+|delete\s+\S+|incr\s+\S+|decr\s+\S+|touch\s+\S+|slabs\s+(?:reassign|automove)|lru_crawler\s+\S+) ]],
             name = "Memcached Command Injection",
             confidence = 2
         },
         -- CouchDB 注入
         {
-            pattern = [[ (?:_all_docs|_design|_view|_update|_show|_list|_rewrite) ]],
+            pattern = [[ /_(?:all_docs|design|view|update|show|list|rewrite)(?=[/?#\s]|$) ]],
             name = "CouchDB Special Endpoint",
             confidence = 2
         },

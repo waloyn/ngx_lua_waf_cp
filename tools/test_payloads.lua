@@ -123,13 +123,13 @@ _M["bot"] = {
         { payload = "Mozilla/5.0 (compatible; Nmap Scripting Engine; https://nmap.org/book/nse.html)", pos = "user-agent", note = "Nmap NSE 扫描" },
         { payload = "Nikto/2.1.6", pos = "user-agent", note = "Nikto Web 漏洞扫描器" },
         { payload = "masscan/1.3 (https://github.com/robertdavidgraham/masscan)", pos = "user-agent", note = "Masscan 扫描工具" },
-        { payload = "python-requests/2.28.1", pos = "user-agent", note = "Python Requests 爬虫" },
-        { payload = "curl/7.84.0", pos = "user-agent", note = "curl 命令行请求" },
         { payload = "acunetix-aspect/1.0", pos = "user-agent", note = "AWVS 扫描器特征" },
         { payload = "BurpSuite/2026.1", pos = "user-agent", note = "BurpSuite 扫描特征" },
         { payload = "-", pos = "user-agent", note = "异常极短 UA" }
     },
     legitimate = {
+        { payload = "python-requests/2.28.1", pos = "user-agent", note = "Python Requests 服务调用" },
+        { payload = "curl/7.84.0", pos = "user-agent", note = "命令行 HTTP 客户端" },
         { payload = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36", pos = "user-agent", note = "Chrome 浏览器" },
         { payload = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Mobile/15E148 Safari/604.1", pos = "user-agent", note = "iOS Safari 浏览器" }
     }

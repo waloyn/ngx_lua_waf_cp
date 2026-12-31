@@ -415,6 +415,10 @@ local function encodeLogBounded(t, limit)
         t[field] = v:sub(1, lo)
         encoded = cjson.encode(t)
     end
+    if t.other_rules then
+        t.other_rules = nil
+        encoded = cjson.encode(t)
+    end
     for _, field in ipairs({ 'request_data', 'query_string', 'request_uri', 'user_agent' }) do
         if encoded and #encoded <= limit then return encoded end
         shrink(field)
@@ -446,6 +450,10 @@ function Waf:recordRequest(rule, body, audit_kind, audit_reason)
         audit_only = audit or nil,
         audit_kind = audit_kind,
         audit_reason = audit_reason,
+        action = audit and 'audit' or self._rule_action,
+        rule_match = self._primary_rule or self._observed_rule,
+        rule_hits = self._rule_hits,
+        other_rules = self._other_rules,
     }
     -- 普通写请求仅保留元数据，可疑访问额外保留 UA。两者均不采集正文、查询串和其他头部。
     if audit_kind ~= 'business' then
@@ -494,15 +502,19 @@ local PROBE_SEGMENTS = {
     ['wp-admin'] = true, ['wp-login'] = true, ['wp-login.php'] = true,
     ['xmlrpc.php'] = true, phpmyadmin = true, ['cgi-bin'] = true,
     ['.env'] = true, ['.git'] = true, ['.svn'] = true, ['server-status'] = true,
-    actuator = true,
 }
 local WRITE_METHODS = { POST = true, PUT = true, PATCH = true, DELETE = true }
 
 local function suspiciousReason(self, method)
-    for segment in (ngx.var.uri or ''):lower():gmatch('[^/]+') do
+    local uri = (ngx.var.uri or ''):lower()
+    for segment in uri:gmatch('[^/]+') do
         if PROBE_SEGMENTS[segment] then return '探测路径：' .. segment end
         if segment:find('^%.env%.') then return '探测路径：.env.*' end
     end
+    -- 探针不依赖浏览器请求头，不应仅因缺少协商头被记为可疑。
+    local endpoint = uri:match('/actuator/([^/]+)/?$')
+    if endpoint == 'health' or endpoint == 'healthcheck' or endpoint == 'info' then return end
+    if uri:find('/actuator/', 1, true) or uri:find('/actuator$') then return '探测路径：actuator' end
     -- 通用后台和文档路径本身不是异常；业务写入和跨域预检也不依赖浏览器导航头。
     if method ~= 'GET' and method ~= 'HEAD' then return end
     if self:isStaticResource() then return end
@@ -522,7 +534,9 @@ local function auditFallback(self)
     local suspicious = WAF_CONFIG.suspicious_audit ~= 'off'
     if not suspicious and not business then return end
     local kind
+    local observed = self._observed_rule
     local reason = suspiciousReason(self, method)
+    if observed and not reason then reason = observed.family .. '：' .. observed.name end
     if reason then
         if not suspicious then return end
         kind = 'suspicious'
@@ -538,13 +552,7 @@ local function auditFallback(self)
     end
 end
 
-function Waf:inAttack(rule, body, level, desc, possibly)
-    self:recordRequest(rule, body)
-    -- Request Audited 是现场留档，不是攻击判定；计入攻击统计会把“其他攻击”刷成噪声
-    if rule ~= 'Request Audited' then
-        self.count:addAttackCount(rule, self.ip, self.host, ngx.var.request_uri)
-    end
-
+local function shouldBlock(self, possibly)
     -- 监控模式下仅记录日志与统计，不拦截请求
     if WAF_CONFIG["mode"] == "monitor" then
         return false
@@ -575,6 +583,14 @@ function Waf:inAttack(rule, body, level, desc, possibly)
         self:blockIp(1)
     end
     return true
+end
+
+function Waf:inAttack(rule, body, level, desc, possibly)
+    local block = shouldBlock(self, possibly)
+    self._rule_action = block and 'block' or (WAF_CONFIG.mode == 'monitor' and 'monitor' or 'allow')
+    self:recordRequest(rule, body)
+    self.count:addAttackCount(rule, self.ip, self.host, ngx.var.request_uri)
+    return block
 end
 
 function Waf:isBigRequest()
@@ -793,6 +809,14 @@ function Waf:auditBody()
         self._audit_body = '[body unreadable: ' .. tostring(self._raw_body_error) .. ']'
         return self._audit_body
     end
+    local content_type = ngx.var.content_type or self.headers['content-type'] or ''
+    local media = decoder.media_type(content_type)
+    -- CC 等事件可能早于 attack() 记录现场，此时还未完成上传分类。
+    if self._file_upload or (self._file_upload == nil and (media == 'multipart/form-data'
+        or decoder.is_binary_upload(raw, media))) then
+        self._audit_body = '[upload body omitted: ' .. #raw .. ' bytes]'
+        return self._audit_body
+    end
     local limit = math.max(0, tonumber(WAF_CONFIG.log_body_limit) or 2048)
     local full_len = #raw
     local marker = full_len > limit and ('...(body truncated: ' .. full_len .. ' > ' .. limit .. ' bytes)') or ''
@@ -801,8 +825,6 @@ function Waf:auditBody()
         return self._audit_body
     end
     local text = raw:sub(1, limit)
-    local content_type = ngx.var.content_type or self.headers['content-type'] or ''
-    local media = type(content_type) == 'string' and (content_type:match('^%s*([^;]+)') or ''):lower() or ''
     local first_byte = raw:sub(1, 1)
 
     -- JSON：小正文精确解析脱敏，大正文只处理受限前缀，避免全量编码/内存放大。
@@ -853,6 +875,48 @@ function Waf:_getRawBody()
     return body
 end
 
+-- pairs 遍历次序不固定，同分时按规则族、特征名、命中位置选择主分类。
+local function takesPriority(current, family, pattern, position)
+    if not current then return true end
+    if pattern.confidence ~= current.confidence then return pattern.confidence > current.confidence end
+    if family ~= current.family then return family < current.family end
+    if pattern.name ~= current.name then return pattern.name < current.name end
+    return position < current.position
+end
+
+-- 同一输入在同一规则族内只计第一条评分规则。观察项不能终止后面的检测。
+local function collectMatch(self, rule, pattern, item)
+    local audit = pattern.action == 'audit'
+    local current = self._primary_rule
+    if audit then
+        if current then return end
+        current = self._observed_rule
+    else
+        self._rule_hits = (self._rule_hits or 0) + 1
+        self._rule_weight = (self._rule_weight or 0) + pattern.confidence
+    end
+    local primary = takesPriority(current, rule.name, pattern, item.pos)
+    if not primary and (audit or (self._other_rules and #self._other_rules >= 4)) then return end
+    local hit = { family = rule.name, name = pattern.name, position = item.pos,
+        confidence = pattern.confidence, level = rule.level }
+    if audit then
+        self._observed_rule = hit
+        return
+    end
+    if primary then
+        self._primary_rule = hit
+        if WAF_CONFIG.debug == 'on' then
+            self._debug_match = rule.name .. ' - ' .. pattern.name .. ' => ' .. pattern.pattern .. ' [TEXT] => ' .. item.text
+        end
+        hit = current
+    end
+    if hit then
+        local others = self._other_rules or {}
+        if #others < 4 then others[#others+1] = hit end
+        self._other_rules = others
+    end
+end
+
 function Waf:attack()
     local max_decode_count = tonumber(WAF_CONFIG["decode_max_count"] or 10)
     local raw_uri = ngx.var.request_uri or ""
@@ -893,22 +957,50 @@ function Waf:attack()
         return
     end
     local content_type = ngx.var.content_type or self.headers['content-type'] or ''
-    local visible, files, parse_err = decoder.multipart(raw_body, content_type, WAF_CONFIG.file_scan_max_size)
+    local media = decoder.media_type(content_type)
+    local method = ngx.req.get_method()
+    local file_limit = tonumber(WAF_CONFIG.file_scan_max_size) or 262144
+    local visible, files, parse_err
+    if (method == 'POST' or method == 'PUT' or method == 'PATCH') and decoder.is_binary_upload(raw_body, media) then
+        -- 复用原始字节，避免对 Office / PDF 数据做 URL 或实体解码。
+        if #raw_body > file_limit then
+            parse_err = decoder.FILE_LIMIT_ERROR
+        else
+            visible, files = '', { raw_body }
+            -- 直传请求的文件名位于顶层 Content-Disposition，而非 multipart 分段中。
+            local disposition = behavior.header(self, 'content-disposition')
+            if disposition then
+                local _, params = decoder.parameters(disposition)
+                visible = disposition
+                if params and params.filename then visible = visible .. '\r\nfilename="' .. params.filename .. '"' end
+                if params and params['filename*'] then visible = visible .. '\r\nfilename*=' .. params['filename*'] end
+            end
+        end
+    elseif media == 'multipart/form-data' then
+        visible, files, parse_err = decoder.multipart(raw_body, content_type, file_limit)
+    else
+        visible, files = raw_body, {}
+    end
+    if parse_err == decoder.FILE_LIMIT_ERROR then
+        self._file_upload = true
+        self:recordRequest('File scan limit', '')
+        if WAF_CONFIG.mode ~= 'monitor' then self:retStatus(413, 'File scan limit exceeded') end
+        return
+    end
     if not visible then
         if self:inAttack('Invalid multipart body', '', 'high', parse_err, self.possibly_count) then
             self:ret403('Invalid multipart body')
         end
         return
     end
-    local body = decoder.unescape(visible, max_decode_count)
+    self._file_upload = #files > 0
+    local body = visible == '' and '' or decoder.unescape(visible, max_decode_count)
     if not body then
         if self:inAttack('Malicious encoding - Body', '', 'high', 'encoding', self.possibly_count) then
             self:ret403('Malicious encoding detected.')
         end
         return
     end
-    local media = content_type:match('^%s*([^;]+)') or ''
-    media = media:lower()
     local is_json_media = media == 'application/json' or media:match('%+json$')
     -- JSON 正文随后按字符串值逐个扫描；避免原始 JSON 与解码值重复做全量正则匹配。
     if body ~= '' and not is_json_media then checkData[#checkData+1] = { pos='body', text=body } end
@@ -945,38 +1037,29 @@ function Waf:attack()
             end
             if hit_pos then
                 for _, patternItem in ipairs(rule.rules) do
-                    local matched, err = ngx.re.match(item.text, patternItem.pattern, 'isjo')
+                    local matched, _, err = ngx.re.find(item.text, patternItem.pattern, 'isjo')
                     if err then
                         ngx.log(ngx.ERR, 'WAF regex failed: ', err)
                         if WAF_CONFIG.mode ~= 'monitor' then self:ret403('Inspection failed') end
                         return
                     end
                     if matched then
-                        local should_block = self:inAttack(
-                            rule.name .. " - " .. hit_pos .. " - " .. patternItem.name,
-                            body,
-                            rule.level,
-                            rule.desc,
-                            patternItem.confidence
-                        )
-                        if should_block then
-                            if WAF_CONFIG["debug"] == "on" then
-                                self:ret403("Attack detected, Debug msg: " ..
-                                    rule.name ..
-                                    " - " .. patternItem.name .. " => " .. patternItem.pattern .. " [TEXT] => " .. item.text)
-                            else
-                                self:ret403("Attack detected.")
-                            end
-                            return
-                        end
-                        -- 若未达拦截阈值（如低置信度累加中或处于 monitor 模式），跳出当前规则继续审计其余规则
-                        break
+                        collectMatch(self, rule, patternItem, item)
+                        if patternItem.action ~= 'audit' then break end
                     end
                 end
             end
         end
     end
-    auditFallback(self)
+    local hit = self._primary_rule
+    if not hit then return auditFallback(self) end
+
+    -- 规则次数和攻击请求数分开；同一次请求只做一次 IP 计分、攻击统计和日志处置。
+    self.count:Incr('rule_hits', nil, self._rule_hits)
+    local label = hit.family .. ' - ' .. hit.position .. ' - ' .. hit.name
+    if self:inAttack(label, body, hit.level, nil, self._rule_weight) then
+        self:ret403(self._debug_match and ('Attack detected, Debug msg: ' .. self._debug_match) or 'Attack detected.')
+    end
 end
 
 function Waf:calculateRequestSize()

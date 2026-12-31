@@ -91,9 +91,10 @@ local _M = {
             confidence = 2
         },
         {
-            pattern = [[__ViewState(?:Encrypted)?=]],
+            pattern = [[(?:^|[?&;])__ViewState(?:Encrypted)?=]],
             name = ".NET ViewState",
-            confidence = 2
+            action = "audit",
+            confidence = 1
         },
         -- Ruby 反序列化
         {

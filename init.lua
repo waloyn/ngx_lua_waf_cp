@@ -355,7 +355,8 @@ function load_rules()
                                     table.insert(preprocessed, {
                                         pattern    = p,
                                         name       = item.name,
-                                        confidence = tonumber(item.confidence) or 1,
+                                        confidence = item.confidence,
+                                        action     = item.action or 'score',
                                     })
                                 end
                             end
