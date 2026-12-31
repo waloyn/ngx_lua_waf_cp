@@ -426,41 +426,44 @@ local function encodeLogBounded(t, limit)
     return encoded
 end
 
-function Waf:recordRequest(rule, body)
-    -- Request Audited 仅用于 monitor 模式的资源留档，不是攻击日志，也不进入攻击统计。
-    if rule == 'Request Audited' and WAF_CONFIG.mode ~= 'monitor' then
-        return
-    end
+function Waf:recordRequest(rule, body, audit_kind, audit_reason)
+    local audit = rule == 'Request Audited'
     -- 每请求只记录一条现场正文；但 Request Diagnostic 这类解析失败必须单独留存
     if self._logged_body and rule ~= 'Request Diagnostic' then
         return
     end
     self._logged_body = true
     local request_uri = escapeAudit(tostring(ngx.var.uri or '/'), 2048)
-    local query_string = escapeAudit(redactFormSecrets(tostring(ngx.var.args or '')), 2048)
-    local user_agent = escapeAudit(tostring(ngx.var.http_user_agent or ''), 512)
     local logTable = {
         request_id = self.request_id,
         attack_type = rule,
         ip = self.ip,
         request_time = ngx.localtime(),
-        http_method = ngx.var.request_method,
+        http_method = ngx.req.get_method(),
         request_uri = request_uri,
         request_protocol = ngx.var.server_protocol,
-        query_string = query_string,
-        request_data = self:auditBody(), -- 保留现场便于人工核查；敏感字段值已脱敏
-        user_agent = user_agent,
-        audit_only = rule == 'Request Audited' or nil,
-        headers = {}
+        host = self.host,
+        audit_only = audit or nil,
+        audit_kind = audit_kind,
+        audit_reason = audit_reason,
     }
-    local n = 0
-    for k, v in pairs(self.headers) do
-        local name = tostring(k):lower()
-        if not isSensitiveHeaderName(name) then
-            n = n + 1
-            if n > 16 then break end
-            local hv = escapeAudit(tostring(type(v) == 'table' and v[1] or v), 128)
-            logTable.headers[name:sub(1, 64)] = hv
+    -- 普通写请求仅保留元数据，可疑访问额外保留 UA。两者均不采集正文、查询串和其他头部。
+    if audit_kind ~= 'business' then
+        logTable.user_agent = escapeAudit(tostring(ngx.var.http_user_agent or ''), 512)
+    end
+    if not audit then
+        logTable.query_string = escapeAudit(redactFormSecrets(tostring(ngx.var.args or '')), 2048)
+        logTable.request_data = self:auditBody()
+        logTable.headers = {}
+        local n = 0
+        for k, v in pairs(self.headers) do
+            local name = tostring(k):lower()
+            if not isSensitiveHeaderName(name) then
+                n = n + 1
+                if n > 16 then break end
+                local hv = escapeAudit(tostring(type(v) == 'table' and v[1] or v), 128)
+                logTable.headers[name:sub(1, 64)] = hv
+            end
         end
     end
     local max_len = math.max(1024, math.min(65536, tonumber(WAF_CONFIG.log_message_limit) or 8192))
@@ -486,35 +489,52 @@ function Waf:blockIp(attackCount)
     ngx.log(ngx.INFO, "Block IP: ", self.ip, " for ", self.block_timeout * attackCount, " seconds")
 end
 
--- 无规则命中的请求只有“可疑”时才留档（Request Audited），否则正常业务请求会逐条写完整正文。
--- 可疑 = 非 GET/HEAD（带 body 的写请求），或扫描器特征：探测路径 / 无 Accept、Sec-Fetch-* 的脚本客户端。
-local SUSPICIOUS_PATH = {
-    '/wp-admin', '/wp-login', 'xmlrpc.php', '/admin', 'phpmyadmin', '/cgi-bin',
-    '/.env', '/.git', '/.svn', '/server-status', '/actuator', '/swagger', '/console',
+-- 按路径段匹配，避免将 /administrator、/.github 等普通路径当作探测。
+local PROBE_SEGMENTS = {
+    ['wp-admin'] = true, ['wp-login'] = true, ['wp-login.php'] = true,
+    ['xmlrpc.php'] = true, phpmyadmin = true, ['cgi-bin'] = true,
+    ['.env'] = true, ['.git'] = true, ['.svn'] = true, ['server-status'] = true,
+    actuator = true,
 }
-local function isSuspicious(self)
-    if ngx.req.get_method() ~= 'GET' and ngx.req.get_method() ~= 'HEAD' then
-        return true
+local WRITE_METHODS = { POST = true, PUT = true, PATCH = true, DELETE = true }
+
+local function suspiciousReason(self, method)
+    for segment in (ngx.var.uri or ''):lower():gmatch('[^/]+') do
+        if PROBE_SEGMENTS[segment] then return '探测路径：' .. segment end
+        if segment:find('^%.env%.') then return '探测路径：.env.*' end
     end
-    local uri = ngx.var.uri or ''
-    local lower = uri:lower()
-    for _, prefix in pairs(SUSPICIOUS_PATH) do
-        if lower:find(prefix, 1, true) then return true end
-    end
-    -- 脚本化客户端：没有 Accept / Sec-Fetch-* 且 UA 非浏览器（curl/python/go-http 等也应留档）
-    if not behavior.header(self, 'accept') and not behavior.header(self, 'sec-fetch-mode') then
-        local ua = (ngx.var.http_user_agent or ''):lower()
+    -- 通用后台和文档路径本身不是异常；业务写入和跨域预检也不依赖浏览器导航头。
+    if method ~= 'GET' and method ~= 'HEAD' then return end
+    if self:isStaticResource() then return end
+    local accept = behavior.header(self, 'accept')
+    if (not accept or accept == '') and not behavior.header(self, 'sec-fetch-mode') then
+        local ua = (behavior.header(self, 'user-agent') or ''):lower()
         if not ua:find('mozilla', 1, true) then
-            return true
+            return '非浏览器客户端缺少 Accept 和 Sec-Fetch-Mode'
         end
     end
-    return false
 end
 
 local function auditFallback(self)
-    -- 需求：Request Audited 仅在 monitor 模式生效，且只写审计日志、不按攻击日志统计。
-    if WAF_CONFIG and WAF_CONFIG.mode == 'monitor' and not self._logged_body and isSuspicious(self) then
-        self:recordRequest("Request Audited", "")
+    if self._logged_body or self._security_event or WAF_CONFIG.mode == 'off' then return end
+    local method = ngx.req.get_method()
+    local business = WAF_CONFIG.business_audit == 'on' and WRITE_METHODS[method]
+    local suspicious = WAF_CONFIG.suspicious_audit ~= 'off'
+    if not suspicious and not business then return end
+    local kind
+    local reason = suspiciousReason(self, method)
+    if reason then
+        if not suspicious then return end
+        kind = 'suspicious'
+        -- 先计数再节流，统计不依赖采样日志条数。
+        self.count:Incr('suspicious_requests')
+    elseif business then
+        kind, reason = 'business', '业务写请求'
+    else
+        return
+    end
+    if self:shouldLogThrottled('audit_' .. kind, tonumber(WAF_CONFIG.audit_log_interval) or 60) then
+        self:recordRequest('Request Audited', '', kind, reason)
     end
 end
 
@@ -709,8 +729,8 @@ end
 --   1. 挑战关闭或非导航请求：保持原有 429（不把 HTML 挑战页返回给接口客户端）；
 --   2. 导航请求：下发人机挑战；下发失败时回退 429。
 -- 同一 IP 的日志与统计按窗口节流，防止持续攻击把磁盘日志与共享计数打爆。
-function Waf:shouldLogThrottled(kind)
-    local seconds = tonumber(WAF_CONFIG["attack_log_interval"]) or 60
+function Waf:shouldLogThrottled(kind, interval)
+    local seconds = interval or tonumber(WAF_CONFIG["attack_log_interval"]) or 60
     if seconds <= 0 then
         return true
     end
@@ -956,9 +976,7 @@ function Waf:attack()
             end
         end
     end
-    if WAF_CONFIG.mode == 'monitor' then
-        auditFallback(self)
-    end
+    auditFallback(self)
 end
 
 function Waf:calculateRequestSize()
@@ -1017,12 +1035,14 @@ function Waf:process()
     local passed = self:hasPassedChallenge()
 
     if self:isBlackIp() then
+        self._security_event = true
         ngx.log(ngx.WARN, "Black IP: ", self.ip)
         if not is_monitor then
             self:ret403("Your IP has been blacklisted")
             return
         end
     elseif self:isBlockedIp() then
+        self._security_event = true
         ngx.log(ngx.WARN, "Blocked IP: ", self.ip)
         if not is_monitor then
             self:ret403("Your IP has been blocked")
@@ -1030,7 +1050,8 @@ function Waf:process()
         end
     elseif not passed and self:isCCAttack(false) then
         if is_monitor then
-            -- 监控模式仅记录，不拦截
+            -- 安全事件即使被日志节流，也不应再归类为普通审计。
+            self._security_event = true
             if self:shouldLogThrottled("cc_block") then
                 self:logCCExceeded("CC Attack (monitor)")
                 self:recordRequest("CC Attack", "")
@@ -1041,6 +1062,7 @@ function Waf:process()
             return
         end
     elseif passed and self:isCCAttack(true) then
+        self._security_event = true
         -- 已通过挑战但仍超出限流阈值，说明是持续刷量，直接 429（累计多窗后可触发临时封禁）
         if self:shouldLogThrottled("cc_block") then
             self:logCCExceeded("CC flood after challenge")
@@ -1055,6 +1077,7 @@ function Waf:process()
     elseif not passed then
         local verdict, score, reasons = self:behaviorVerdict()
         if is_monitor and verdict then
+            self._security_event = true
             -- 监控模式仅记录行为判定结果
             if self:shouldLogThrottled("behavior_monitor") then
                 ngx.log(ngx.WARN, "Behavior ", verdict, " (monitor): ", self.ip, " score=", score,

@@ -133,6 +133,7 @@ createApp({
             ],
             dashboardStats: {
                 totalRequests: 0,
+                suspiciousRequests: 0,
                 blockedRequests: 0,
                 vulnRequests: 0,
                 ccRequests: 0,
@@ -195,12 +196,11 @@ createApp({
             logQuery: {
                 host: '',
                 date: getTodayString(0),
-                limit: 100
+                limit: 100,
+                kind: 'all'
             },
-            logLocalFilter: {
-                keyword: '',
-                disposition: 'all'
-            },
+            logKeyword: '',
+            logQueryId: 0,
 
             // Settings data
             configContent: '',
@@ -320,17 +320,11 @@ createApp({
             return this.configContent.split(/\r?\n/).length;
         },
         filteredLogs() {
-            const kw = (this.logLocalFilter.keyword || '').toLowerCase();
-            const disp = this.logLocalFilter.disposition;
+            const kw = this.logKeyword.toLowerCase();
+            if (!kw) return this.logs;
             return this.logs.filter(log => {
-                const audit = this.isAuditLog(log);
-                if (disp === 'blocked' && audit) return false;
-                if (disp === 'audit' && !audit) return false;
-                if (kw) {
-                    const haystack = `${log.ip || ''} ${log.ip_location || ''} ${log.attack_type || ''} ${log.category_name || ''} ${log.request_uri || ''} ${log.http_method || ''}`.toLowerCase();
-                    if (!haystack.includes(kw)) return false;
-                }
-                return true;
+                const haystack = `${log.ip || ''} ${log.ip_location || ''} ${log.attack_type || ''} ${log.category_name || ''} ${log.audit_reason || ''} ${log.request_uri || ''} ${log.http_method || ''}`;
+                return haystack.toLowerCase().includes(kw);
             });
         },
         modalSummary() {
@@ -342,7 +336,9 @@ createApp({
                 time: obj.time || this.formatDate(raw.request_time) || '-',
                 ip: obj.ip || raw.ip || '-',
                 location: obj.location || raw.ip_location || '未知',
-                attackType: obj.attack_type || obj.type || raw.category_name || raw.attack_type || '安全事件',
+                audit: this.isAuditLog(raw),
+                reason: raw.audit_reason,
+                attackType: this.isAuditLog(raw) ? (raw.category_name || '审计留档') : (obj.attack_type || obj.type || raw.category_name || raw.attack_type || '安全事件'),
                 host: obj.host || headers.host || raw.host || '-',
                 method: obj.method || raw.http_method || 'GET',
                 uri: obj.request_uri || obj.url || obj.uri || raw.request_uri || '-',
@@ -736,6 +732,7 @@ createApp({
                 const typesList = toArray(stats.attack_types_list ?? stats.attackTypesList);
 
                 this.dashboardStats.totalRequests = totalReq;
+                this.dashboardStats.suspiciousRequests = Number(stats.suspicious_requests) || 0;
                 this.dashboardStats.blockedRequests = blockedReq;
                 this.dashboardStats.vulnRequests = vulnReq;
                 this.dashboardStats.ccRequests = ccReq;
@@ -1627,11 +1624,13 @@ createApp({
             this.loadLogs();
         },
         async loadLogs() {
+            const queryId = ++this.logQueryId;
             try {
                 const limit = Number(this.logQuery.limit) || 100;
                 const logsData = await this.apiRequest(
-                    `/api/logs?host=${encodeURIComponent(this.logQuery.host)}&date=${encodeURIComponent(this.logQuery.date)}&limit=${limit}`
+                    `/api/logs?host=${encodeURIComponent(this.logQuery.host)}&date=${encodeURIComponent(this.logQuery.date)}&limit=${limit}&kind=${this.logQuery.kind}`
                 );
+                if (queryId !== this.logQueryId) return;
                 let parsedLogs = [];
                 if (Array.isArray(logsData)) {
                     parsedLogs = logsData.map(line => {
@@ -1640,7 +1639,7 @@ createApp({
                 }
                 this.logs = parsedLogs;
             } catch (error) {
-                this.logs = [];
+                if (queryId === this.logQueryId) this.logs = [];
             }
         },
         viewLogDetail(log) {

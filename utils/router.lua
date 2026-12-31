@@ -234,7 +234,8 @@ function _M.handle()
             local date = args and argString(args.date) or ngx.today()
             local limit_arg = args and argString(args.limit)
             local limit = limit_arg and tonumber(limit_arg) or 100
-            local logs = api.getLogs(host, date, limit)
+            local kind = args and argString(args.kind)
+            local logs = api.getLogs(host, date, limit, kind)
             response(logs)
         end
 

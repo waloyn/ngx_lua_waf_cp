@@ -365,9 +365,20 @@ session:{id}        # 带类型的用户和CSRF单记录（管理后台）
 - `request_data` 转义后最长 `log_body_limit` 字节（默认 2048，`0` 表示不记录正文），超出追加 `...(body truncated: N > M bytes)`；二进制字节转义为 `\xNN`
 - 敏感字段（password / pwd / token / secret / authorization / cookie / session / csrf / api_key 等，含 `access_token` 这类包含式键名）只保留键名，值落盘为 `***(字节数)B`；`k=v` 表单/查询串、multipart、JSON 与 XML 均适用
 - 每个请求至多一条现场记录：命中规则时 `attack_type` 为规则名；CC/行为/封禁类判定使用对应记录名；超限为 `Request size limit`
-- `Request Audited` **仅在 monitor 模式下**对可疑但未命中规则的请求生成，并带 `"audit_only": true`；protection 模式不生成，避免把资源留档当作攻击日志写入
-- `Request Audited` 只写审计日志，不计入攻击统计与历史攻击日志分析（`attack_other`/`attack_vuln_total`、仪表盘攻击日志聚合均排除）
-- 可疑条件：非 GET/HEAD 的写请求，或探测路径（`/.env`、`/wp-admin` 等）/ 无 `Accept`、`Sec-Fetch-*` 的非浏览器 UA（含 curl/python/go-http）；正常 GET 页面导航不落档
+
+#### 可疑访问与业务审计
+
+`monitor` 和 `protection` 均支持独立审计，`off` 模式不审计。审计只记录未被其他安全事件归类的请求，不触发挑战、拦截或封禁，也不进入攻击统计。配置文件 `conf.d/waf.conf`：
+
+| 配置 | 默认值 | 说明 |
+|---|---|---|
+| `suspicious_audit` | `on` | 记录可疑访问。升级后防护模式也会留档，设为 `off` 关闭该分类及计数 |
+| `business_audit` | `off` | 可选记录普通 POST、PUT、PATCH、DELETE。OPTIONS 预检不属于业务写入 |
+| `audit_log_interval` | `60` | 同一 IP 每类审计在间隔内只记首条，单位秒，范围 0–86400，0 表示不节流 |
+
+探测路径按路径段忽略大小写匹配（如 `/.env`、`/wp-admin`），优先于业务写入。普通 `/admin`、`/swagger`、`/console` 路径不单独构成可疑。非静态 GET/HEAD 若缺少 Accept 和 Sec-Fetch-Mode，且 UA 不含 Mozilla，也会标为可疑。
+
+两类日志均为 `Request Audited`，带 `audit_only=true`、`audit_kind`（`suspicious` 或 `business`）和 `audit_reason`。只留请求元数据，可疑访问额外保留 UA，不保存正文、查询串或其他请求头。开启统计时，仪表盘与 `/api/stats` 的 `suspicious_requests` 按请求计数，不受日志节流影响。旧审计记录仍可在“全部审计留档”查看，不追溯为可疑访问。
 
 ### 5. 统计分析
 
@@ -424,7 +435,7 @@ session:{id}        # 带类型的用户和CSRF单记录（管理后台）
 - `PUT /api/rules/{file}` - 更新规则/开关规则
 
 #### 日志查询
-- `GET /api/logs?host=&date=&limit=` - 查询日志
+- `GET /api/logs?host=&date=&limit=&kind=all` - 在日志读取预算内先按类别过滤，再返回最新记录。`kind` 可选 `all`、`suspicious`、`business`、`audit`（全部审计）、`behavior`、`attack`（攻击与其他检测）
 
 #### 文件操作
 - `GET /api/read-file?file=` - 读取文件

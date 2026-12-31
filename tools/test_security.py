@@ -415,10 +415,71 @@ test('P1 JSON audit body respects log_body_limit',r'''WAF_CONFIG.log_body_limit=
 test('P1 audit body is truncated and binary-safe',r'''body='a\0b'..string.rep('x',50);WAF_CONFIG.log_body_limit=10;local w=require'waf':new();w:recordRequest('XSS','');assert(encoded.request_data:find('\\x00',1,true) and encoded.request_data:find('body truncated',1,true) and #encoded.request_data<200)''')
 test('P1 form, multipart, XML and oversized-JSON redaction resist bypasses',r'''body='note=password&password=hunter2&PASSWORD=s3cr3t';local w=require'waf':new();w:recordRequest('XSS','');assert(encoded.request_data:find('hunter2',1,true)==nil and encoded.request_data:find('s3cr3t',1,true)==nil);reset();ngx.var.content_type='multipart/form-data; boundary=B';body='--B\r\nContent-Disposition: form-data; name="password"\r\n\r\nhunter2\r\n--B--\r\n';local w2=require'waf':new();w2:recordRequest('XSS','');assert(encoded.request_data:find('hunter2',1,true)==nil);reset();body='<password>hunter2</password><user>bob</user>';local w3=require'waf':new();w3:recordRequest('XSS','');assert(encoded.request_data:find('hunter2',1,true)==nil and encoded.request_data:find('bob',1,true));reset();WAF_CONFIG.log_body_limit=100;body='{"password":"secret","pad":"'..string.rep('y',70000)..'"}';local w4=require'waf':new();w4:recordRequest('XSS','');assert(encoded.request_data:find('secret',1,true)==nil and encoded.request_data:find('password',1,true))''')
 test('P1 empty JSON body is not treated as malformed JSON',"body='';ngx.var.content_type='application/json';local ok,e=pcall(function()require'waf':new():attack()end);assert(ok)")
-test('P1 audited non-hit is monitor-only, logged as audit, never counted as attack',"WAF_CONFIG.mode='protection';local wp=require'waf':new();local recs={};local rp=wp.recordRequest;wp.recordRequest=function(self,r,b)recs[#recs+1]=r;return rp(self,r,b)end;wp:attack();assert(#recs==0);WAF_CONFIG.mode='monitor';local w=require'waf':new();local records,attacks={},0;local record=w.recordRequest;w.recordRequest=function(self,r,b) records[#records+1]=r;return record(self,r,b) end;w.count={addAttackCount=function()attacks=attacks+1 end};w:attack();assert(#records==1 and records[1]=='Request Audited' and attacks==0 and encoded.audit_only==true);w:inAttack('SQL Injection','','high','',1);assert(attacks==1)")
-test('P1 quiet GET navigation is not audited',"WAF_CONFIG.mode='monitor';headers={accept='text/html',['user-agent']='Mozilla/5.0 (Windows NT 10.0; Win64; x64)'};ngx.var.uri='/index.html';local w=require'waf':new();local records={};local record=w.recordRequest;w.recordRequest=function(self,r,b) records[#records+1]=r;return record(self,r,b) end;w:attack();assert(#records==0)")
-test('P1 suspicious requests are audited only in monitor mode without inflating attack stats',"WAF_CONFIG.mode='monitor';local cases={{method='POST',headers={['content-type']='text/xml'},uri='/soap/svc.asmx'},{method='GET',headers={},uri='/nothing'}};for _,c in ipairs(cases) do body='x';method=c.method;headers=c.headers;ngx.var.uri=c.uri;local w=require'waf':new();local records,attacks={},0;local record=w.recordRequest;w.recordRequest=function(self,r,b) records[#records+1]=r;return record(self,r,b) end;w.count={addAttackCount=function()attacks=attacks+1 end};w:attack();assert(#records==1 and records[1]=='Request Audited' and attacks==0) end")
-test('P1 scanner path is audited',"WAF_CONFIG.mode='monitor';method='GET';headers={['user-agent']='Mozilla/5.0',accept='text/html'};ngx.var.uri='/.env';local w=require'waf':new();local records={};local record=w.recordRequest;w.recordRequest=function(self,r,b) records[#records+1]=r;return record(self,r,b) end;w:attack();assert(#records==1 and records[1]=='Request Audited')")
+test('P1 audit modes, reasons and metadata isolation',r'''
+local W=require'waf'
+for _,mode in ipairs({'monitor','protection','off'}) do
+    reset();WAF_CONFIG.mode=mode;WAF_CONFIG.statistics='on';WAF_CONFIG.business_audit='on'
+    WAF_CONFIG.audit_log_interval=0
+    ngx.var.uri='/site/WP-Admin/index.php';ngx.var.request_uri=ngx.var.uri
+    ngx.var.http_user_agent='Example';ngx.var.args='customer=private'
+    method='POST';ngx.var.request_method=method;body='customer=private';headers={['x-customer']='private'}
+    W:new():process()
+    local counts=ngx.shared.nova_waf_count
+    if mode=='off' then
+        assert(not encoded and not counts:get('count_suspicious_requests'))
+    else
+        assert(encoded.audit_only and encoded.audit_kind=='suspicious' and encoded.audit_reason=='探测路径：wp-admin')
+        assert(encoded.user_agent=='Example' and not encoded.headers and not encoded.query_string and not encoded.request_data)
+        assert(counts:get('count_suspicious_requests')==1 and not counts:get('count_reqDenyCount'))
+        assert(not counts:get('count_attack_vuln_total') and not counts:get('count_attack_cc_total'))
+        WAF_CONFIG.suspicious_audit='off';encoded=nil;W:new():process()
+        assert(not encoded and counts:get('count_suspicious_requests')==1)
+    end
+end
+''')
+test('P1 audit distinguishes ordinary writes, navigation, preflight and sparse clients',r'''
+local W=require'waf'
+WAF_CONFIG.mode='monitor';WAF_CONFIG.audit_log_interval=0
+for _,m in ipairs({'POST','PUT','PATCH','DELETE'}) do
+    method=m;body='customer=private';ngx.var.uri='/orders';ngx.var.http_user_agent='Example'
+    WAF_CONFIG.business_audit='off';encoded=nil;W:new():process();assert(not encoded,m)
+    WAF_CONFIG.business_audit='on';W:new():process()
+    assert(encoded.audit_kind=='business' and encoded.audit_only and encoded.http_method==m)
+    assert(not encoded.headers and not encoded.user_agent and not encoded.request_data and not encoded.query_string)
+end
+encoded=nil;method='OPTIONS';W:new():process();assert(not encoded)
+method='GET';headers={accept='text/html',['user-agent']='Mozilla/5.0'}
+for _,uri in ipairs({'/index.html','/admin','/swagger','/console','/administrator','/.github','/wp-admin-guide'}) do
+    ngx.var.uri=uri;W:new():process();assert(not encoded,uri)
+end
+headers={};ngx.var.uri='/main.js';W:new():process();assert(not encoded)
+ngx.var.uri='/';method='HEAD';W:new():process()
+assert(encoded.audit_reason:find('非浏览器',1,true) and encoded.audit_kind=='suspicious')
+''')
+test('P1 audit counts requests before IP and category throttling',r'''
+local W=require'waf'
+WAF_CONFIG.statistics='on';WAF_CONFIG.business_audit='on';WAF_CONFIG.audit_log_interval=10
+local function request(m)
+    method=m;ngx.var.request_method=m;encoded=nil;W:new():process();return encoded and encoded.audit_kind
+end
+assert(request('GET')=='suspicious' and request('POST')=='business')
+clock=1009;assert(not request('GET') and not request('POST'))
+ngx.var.remote_addr='203.0.113.10';assert(request('GET')=='suspicious')
+ngx.var.remote_addr='203.0.113.9';clock=1010;assert(request('GET')=='suspicious')
+assert(ngx.shared.nova_waf_count:get('count_suspicious_requests')==4)
+assert(ngx.shared.nova_waf_count:get('hourly_suspicious_requests')==4)
+''')
+test('P1 throttled monitor security events never become audits',r'''
+local W=require'waf'
+for _,event in ipairs({'CC Attack','Behavior Detection'}) do
+    reset();WAF_CONFIG.statistics='on';WAF_CONFIG.mode='monitor';WAF_CONFIG.audit_log_interval=0
+    if event=='CC Attack' then ngx.shared.nova_waf:set('ccw:203.0.113.9',100,30)
+    else WAF_CONFIG.behavior_defence='on';WAF_CONFIG.behavior_sample=0;WAF_CONFIG.cc_challenge='auto' end
+    W:new():process();assert(encoded.attack_type==event)
+    encoded=nil;W:new():process()
+    assert(not encoded and not ngx.shared.nova_waf_count:get('count_suspicious_requests'))
+end
+''')
 test('P1 one audit record per request, no duplicate',"body='UNION SELECT';method='POST';local raw=assert(require'rule_loader'.read(ROOT..'rules/sqli.lua'));RULE_FILES.sqli={name=raw.name,positions={'body'},rules=raw.rules};local w=require'waf':new();local records={};local record=w.recordRequest;w.recordRequest=function(self,r,b) records[#records+1]=r;return record(self,r,b) end;local ok,e=pcall(function()w:attack()end);assert(not ok and e.exit==403);assert(#records==1 and records[1]:find('Sql Injection',1,true))")
 test('P2 Content-Length and chunked reads are bounded',"local r=require'request';ngx.var.content_length='5';body='12345';assert(r.readBody(4)==nil);ngx.var.content_length=nil;assert(r.readBody(4)==nil);assert(r.readBody(5)=='12345')")
 test('P2 challenge denial is counted before terminating exit',"WAF_CONFIG.cc_challenge='js';headers.accept='text/html';local w=require'waf':new();local denied,attacks=0,0;local ok,e=pcall(function()w.count={addChallengeCount=function()end,addReqDenyCount=function()denied=denied+1 end,addAttackCount=function()attacks=attacks+1 end};w:handleCC('cc','limit')end);assert(not ok and e.exit==403 and denied==1 and attacks==1)")
@@ -437,6 +498,39 @@ test('P2 exit archive snapshots without deleting hourly keys and retains keys on
 test('P2 config validation rejects unsafe values and saves are prevalidated',"assert(not validate_config_content('mode = \"bad\"'));assert(not validate_config_content('mode = \"protection\"\\nblock_time = -1'));assert(not validate_config_content('mode = \"protection\"\\ncc_block_count = -1'));assert(not validate_config_content('mode = \"protection\"\\nattack_log_interval = -1'));assert(validate_config_content('mode = \"protection\"\\nblock_time = 60\\ncc_block_count = 5\\nattack_log_interval = 60\\n'))")
 with tempfile.TemporaryDirectory(prefix='waf-test-') as folder:
     L.globals().TEMP = folder.encode()+b'/'
+    test('P2 audit configuration validates intervals and switches',r'''
+    local mode='mode = "protection"\n'
+    for _,s in ipairs({'business_audit=maybe','suspicious_audit=1','audit_log_interval=-1',
+        'audit_log_interval=1.5','audit_log_interval=86401'}) do assert(not validate_config_content(mode..s)) end
+    assert(validate_config_content(mode..'business_audit=on\nsuspicious_audit=off\naudit_log_interval=0'))
+    assert(validate_config_content(mode..'audit_log_interval=86400'))
+    ''')
+    day = execute('return os.date("%Y-%m-%d",ngx.time())').decode()
+    (Path(folder)/day).mkdir()
+    test('P2 audit log filters before limit and stats exclude legacy and current audit records',r'''
+    local api=require'api';local day=os.date('%Y-%m-%d',ngx.time())
+    WAF_CONFIG.log_path=TEMP;WAF_CONFIG.statistics='on'
+    local file=assert(io.open(TEMP..day..'/app.example.log','wb'))
+    local function save(item,time)
+        item.request_time=day..' '..time;file:write(py_encode(item),'\n')
+    end
+    local W=require'waf';ngx.var.request_method=method;W:new():process();save(encoded,'00:01:00');W:new():process()
+    WAF_CONFIG.business_audit='on';method='POST';ngx.var.request_method=method;W:new():process();save(encoded,'00:02:00')
+    save({attack_type='Request Audited'},'00:03:00');file:close()
+    local stats=api.getStats('day')
+    assert(stats.suspicious_requests==2 and stats.total_requests==3 and stats.blocked_requests==0)
+    assert(stats.vuln_requests==0 and stats.cc_requests==0 and #stats.recent_attacks==0)
+    file=assert(io.open(TEMP..day..'/app.example.log','ab'))
+    save({attack_type='Behavior Challenge'},'00:04:00');save({attack_type='CC Attack'},'00:05:00');file:close()
+    local function first(kind)
+        local rows=api.getLogs('app.example',day,1,kind);assert(#rows==1,kind)
+        return require'cjson.safe'.decode(rows[1])
+    end
+    local row=first('suspicious');assert(row.category_name=='可疑访问' and row.is_attack==false and row.audit_reason)
+    assert(first('business').category_name=='业务写入' and first('audit').category_name=='审计留档')
+    assert(first('behavior').attack_type=='Behavior Challenge' and first('attack').attack_type=='CC Attack')
+    assert(#api.getLogs('app.example',day,10,'audit')==3 and #api.getLogs('app.example',day,10)==5)
+    ''')
     test('P2 atomic file replacement and lock contention',"local s=require'file_store';assert(s.withLock(TEMP..'config',function()return s.write(TEMP..'config','one')end));assert(s.withLock(TEMP..'config',function()return s.write(TEMP..'config','two')end));local f=assert(io.open(TEMP..'config'));assert(f:read('*a')=='two');f:close();ngx.shared.dict_locks:add('file:'..TEMP..'config',true,30);assert(not s.withLock(TEMP..'config',function()error('must not enter')end))")
 
 print('\nExisting rule benchmark (PCRE2 adapter):',flush=True)

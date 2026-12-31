@@ -111,7 +111,7 @@ return _M
 - 日志按配置的 server_name 归桶，未知/超出 Host 缓存预算统一归桶；小型缓冲替代每 Host 20,000 槽预分配。默认最多 64 个站点实例加一个溢出桶。
 - 默认仅持久化截断后的请求现场：`log_body_limit=2048`（`0` 可关闭），且 `log_message_limit` 约束整条日志；产生 Unicode 转义或二进制转义时可能提前截断。
 - 日志持久化前对 body/query 中的凭证字段脱敏（表单、multipart、JSON、XML；含 session/csrf/api_key 等），请求头排除 Cookie/Authorization/token/secret/key/session/csrf；不会记录完整原始凭证。
-- `Request Audited` 仅在 monitor 模式生成，标记 `audit_only=true`，不进入攻击计数、攻击分类日志聚合，不作为攻击日志统计。
+- `monitor` 与 `protection` 都支持 `Request Audited`（`audit_only=true`）。可疑访问默认开启，普通业务写入默认关闭。两类审计不留正文、查询串或其他请求头，仅可疑访问额外保留 UA；不进入攻击统计和攻击日志聚合。按 IP、类别节流不影响可疑访问计数。
 - 检测、拒绝和挑战各自记录；一次拒绝只计一次，monitor 检测不凭空变成拦截数。攻击分类从规则族名产生，不依赖 URI 子串。
 - 日志 API/仪表盘的历史日志分析改为有界尾读：每文件最多 256 KiB、每请求最多 4 MiB/64 个文件/10,000 条记录。这是近期日志采样，不代表全历史精确聚合；准确长期统计应使用共享计数归档或外部日志系统。
 

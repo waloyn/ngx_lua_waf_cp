@@ -111,6 +111,10 @@ local function logLines(file, budget)
     end, #data
 end
 
+local function isAudit(item)
+    return item.audit_only == true or item.attack_type == 'Request Audited'
+end
+
 -- 扫描指定日期列表的WAF攻击日志文件，深度聚合安全态势指标与明细
 local function scanPeriodLogs(dates, filter_hour, baseLogsPath)
     local log_records = {}
@@ -150,7 +154,7 @@ local function scanPeriodLogs(dates, filter_hour, baseLogsPath)
                             if #log_records >= 10000 then budget = 0;break end
                             local item = cjson.decode(line)
                             if type(item) == 'table' and type(item.attack_type) == 'string'
-                                and item.audit_only ~= true and item.attack_type ~= 'Request Audited' then
+                                and not isAudit(item) then
                                 local req_time = item.request_time or ""
                                 local h = tonumber(req_time:match("%s(%d%d):")) or 0
                                 if not filter_hour or h == filter_hour then
@@ -277,6 +281,11 @@ local function mergeStatKey(stats, ip_counts, attacker_ip_counts, vuln_ip_counts
 
     if sub_key == "reqCount" then
         stats.total_requests = stats.total_requests + val
+        return
+    end
+
+    if sub_key == "suspicious_requests" then
+        stats.suspicious_requests = stats.suspicious_requests + val
         return
     end
 
@@ -728,6 +737,7 @@ function _M.getStats(period)
 
     local stats = {
         total_requests = 0,
+        suspicious_requests = 0,
         blocked_requests = 0,
         vuln_requests = 0,
         cc_requests = 0,
@@ -1098,8 +1108,18 @@ function _M.saveFile(fileName, content)
     end)
 end
 
--- 获取系统日志（校验日期格式、复用 sanitizeHost 清洗域名，并倒序返回最新 limit 条记录）
-function _M.getLogs(host, date, limit)
+local auditLabels = { suspicious = '可疑访问', business = '业务写入' }
+local function matchesLogKind(item, kind)
+    if not kind or kind == 'all' then return true end
+    if isAudit(item) then
+        return kind == 'audit' or (auditLabels[kind] and item.audit_kind == kind)
+    end
+    local behavior = item.attack_type == 'Behavior Detection' or item.attack_type == 'Behavior Challenge'
+    return kind == (behavior and 'behavior' or 'attack')
+end
+
+-- 在截取最新 limit 条之前过滤；扫描预算仍按所有日志计算。
+function _M.getLogs(host, date, limit, kind)
     if type(host) ~= "string" then host = nil end
     if type(date) ~= "string" or not date:match("^%d%d%d%d%-%d%d%-%d%d$") then
         ngx.log(ngx.WARN, "Invalid log query date: ", tostring(date))
@@ -1129,7 +1149,7 @@ function _M.getLogs(host, date, limit)
     end
 
     local all_records = {}
-    local budget, opened = 4194304, 0
+    local budget, opened, scanned = 4194304, 0, 0
     for _, logFilePath in ipairs(files_to_read) do
         if budget <= 0 or opened >= 64 then break end
         local file = io.open(logFilePath, "r")
@@ -1138,15 +1158,16 @@ function _M.getLogs(host, date, limit)
             local lines, bytes = logLines(file, budget)
             budget = budget - bytes
             for line in lines do
-                if #all_records >= 10000 then budget = 0;break end
+                if scanned >= 10000 then budget = 0;break end
                 if line ~= "" then
+                    scanned = scanned + 1
                     local ok, logData = pcall(cjson.decode, line)
-                    if ok and type(logData) == 'table' then
+                    if ok and type(logData) == 'table' and matchesLogKind(logData, kind) then
                         if logData.ip then
                             logData.ip_location = ipUtil.getIPLocation(logData.ip)
                         end
-                        if logData.audit_only == true or logData.attack_type == 'Request Audited' then
-                            logData.category_name = '审计留档'
+                        if isAudit(logData) then
+                            logData.category_name = auditLabels[logData.audit_kind] or '审计留档'
                             logData.is_attack = false
                         elseif countMod and countMod.classifyAttack and logData.attack_type then
                             local cat_name = countMod.classifyAttack(logData.attack_type, logData.request_uri)
