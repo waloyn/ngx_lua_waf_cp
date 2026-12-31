@@ -706,7 +706,7 @@ local function finalizeStats(stats, ip_counts, attacker_ip_counts, vuln_ip_count
         cc_ip_count = stats.cc_ips_count,
         cc_attack_count = stats.cc_requests,
         peak_cc_hour = peak_c_cnt > 0 and string.format("%02d点", peak_c_h) or "-",
-        peak_cc_count = peak_cc_cnt,
+        peak_cc_count = peak_c_cnt,
         challenge_issued = stats.challenge.issued or 0,
         challenge_passed = stats.challenge.passed or 0,
         challenge_failed = stats.challenge.failed or 0,
@@ -781,6 +781,7 @@ function _M.getStats(period)
         challenge = { issued = 0, passed = 0, failed = 0 },
         challenge_by_type = {},
         period = p,
+        runtime_mode = WAF_CONFIG and WAF_CONFIG.mode,
         report_time = os.date("%Y-%m-%d %H:%M:%S", now_ts)
     }
 
@@ -972,6 +973,8 @@ function _M.removeFromWhiteList(ip) return updateList('whiteIp', ip, true) end
 -- 获取规则配置
 function _M.getRules()
     local rules = {}
+    -- 磁盘开关与当前 worker 的值可能不同；仅返回每条规则对应的布尔值。
+    local _, _, saved = validate_config_content(_M.readFile('waf.conf'))
     local rulesPath = CURRENT_PATH .. "rules/"
     local files = localFile.getFiles(rulesPath)
 
@@ -991,7 +994,8 @@ function _M.getRules()
                         desc = ruleModule.desc or "",
                         level = ruleModule.level or "medium",
                         position = ruleModule.position or "uri,body",
-                        enabled = enabled
+                        enabled = enabled,
+                        saved_enabled = saved and saved[configKey] ~= 'off'
                     }
                 else
                     ngx.log(ngx.WARN, "Failed to load rule module: ", ruleName)
@@ -1164,6 +1168,9 @@ function _M.getLogs(host, date, limit, kind)
                     scanned = scanned + 1
                     local ok, logData = pcall(cjson.decode, line)
                     if ok and type(logData) == 'table' and matchesLogKind(logData, kind) then
+                        if not logData.host and not (type(logData.headers) == 'table' and logData.headers.host) then
+                            logData.host = logFilePath:match('([^/]+)%.log$')
+                        end
                         if logData.ip then
                             logData.ip_location = ipUtil.getIPLocation(logData.ip)
                         end
@@ -1189,7 +1196,7 @@ function _M.getLogs(host, date, limit, kind)
     for i = 1, count do
         table.insert(content, cjson.encode(all_records[i]))
     end
-    return content
+    return ensure_array(content)
 end
 
 return _M

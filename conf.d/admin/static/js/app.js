@@ -33,11 +33,14 @@ function isValidIpv4OrCidr(entry) {
 
 function isValidIpOrCidr(entry) {
     if (isValidIpv4OrCidr(entry)) return true;
-    // Basic IPv6 / CIDR check
     const parts = entry.split('/');
-    if (parts.length > 2) return false;
-    const addr = parts[0];
-    if (!addr.includes(':') || !/^[0-9a-fA-F:]+$/.test(addr)) return false;
+    if (parts.length > 2 || !parts[0].includes(':') || !/^[0-9a-fA-F:.]+$/.test(parts[0])) return false;
+    try {
+        new URL(`http://[${parts[0]}]/`);
+    } catch (error) {
+        if (error instanceof TypeError) return false;
+        throw error;
+    }
     if (parts.length === 2) {
         if (!/^\d+$/.test(parts[1])) return false;
         const prefix = Number(parts[1]);
@@ -62,11 +65,17 @@ function aggregateTopEntries(entries, maxSlices = 8) {
     return head;
 }
 
-createApp({
+function listEntries(text) {
+    return new Set(text.split('\n').map(line => line.split('#', 1)[0].trim()).filter(Boolean));
+}
+
+const desktop = window.matchMedia('(min-width: 1024px)');
+const app = createApp({
+    components: { ListEditor, ConfigEditor, MetricCard, StatusBadge, ChartPanel, EventTable, OverlayPanel, ToastStack },
     data() {
         const initialHash = (window.location.hash || '').replace(/^#/, '');
         const initialPage = VALID_PAGES.includes(initialHash) ? initialHash : 'dashboard';
-        const storedUser = sessionStorage.getItem('admin_username') || localStorage.getItem('username') || '管理员';
+        const storedUser = sessionStorage.getItem('admin_username') || '管理员';
 
         return {
             currentPage: initialPage,
@@ -74,9 +83,20 @@ createApp({
             pendingRequests: 0,
             showGlobalLoading: false,
             loadingDelayTimer: null,
-            apiHealthy: true,
+            apiHealthy: null,
+            runtimeMode: '',
+            desktop: desktop.matches,
+            icons: {
+                dashboard: 'M3 3h7v9H3zM14 3h7v5h-7zM3 16h7v5H3zM14 12h7v9h-7z',
+                logs: 'M4 3h16v18H4zM8 8h8M8 12h8M8 16h5',
+                rules: 'M12 2l9 4v5q0 7-9 11-9-4-9-11V6zM8 11l3 3 5-5',
+                blackwhitelist: 'M3 6h3M9 6h12M3 12h3M9 12h12M3 18h3M9 18h12',
+                settings: 'M3 6h4m4 0h10M3 12h10m4 0h4M3 18h4m4 0h10M7 4h4v4H7zM13 10h4v4h-4zM7 16h4v4H7z'
+            },
+            pages: { dashboard: '安全概览', logs: '安全事件', rules: '防护规则', blackwhitelist: '黑白名单', settings: '系统设置' },
             adminUsername: storedUser,
             hasPendingReload: sessionStorage.getItem(PENDING_RELOAD_KEY) === 'true',
+            pendingConfig: sessionStorage.getItem('waf_pending_config') === 'true',
 
             // Queue-based toast notifications
             toasts: [],
@@ -108,26 +128,28 @@ createApp({
 
             // Per-action loading states
             reloadingConfig: false,
-            savingFiles: {
-                blackIp: false,
-                whiteIp: false,
-                whitehost: false,
-                'waf.conf': false
-            },
+            savingFile: '',
             blockingIps: {},
-            togglingRules: {},
+            togglingRule: '',
+            rulesError: '',
+            loadingRules: false,
 
             // Dashboard data & view controls
-            dashboardTab: 'threat',
+            dashboardTab: 'overview',
+            dashboardTabs: { overview: '态势概览', threat: '攻击分析', traffic: '流量画像' },
+            statsRequest: 0,
+            statsController: null,
+            statsError: '',
+            loadedPeriod: '',
             autoRefreshEnabled: true,
             autoRefreshInterval: 30,
             autoRefreshCountdown: 30,
             refreshTimer: null,
             statsPeriod: 'day',
             periodOptions: [
-                { key: 'day', label: '日 (今日)' },
-                { key: 'week', label: '周 (7天)' },
-                { key: 'month', label: '月 (30天)' },
+                { key: 'day', label: '今日' },
+                { key: 'week', label: '近7天' },
+                { key: 'month', label: '近30天' },
                 { key: 'hour', label: '当前小时' },
                 { key: 'process', label: '启动至今' }
             ],
@@ -186,11 +208,9 @@ createApp({
                 whiteIp: '',
                 whitehost: ''
             },
-            listErrors: {
-                blackIp: '',
-                whiteIp: '',
-                whitehost: ''
-            },
+            fileStates: { blackIp: 'loading', whiteIp: 'loading', whitehost: 'loading', 'waf.conf': 'loading' },
+            fileErrors: {},
+            fileRequests: {},
 
             // Logs data
             logs: [],
@@ -202,11 +222,13 @@ createApp({
             },
             logKeyword: '',
             logQueryId: 0,
+            logsLoading: false,
+            logError: '',
+            appliedQuery: '',
 
             // Settings data
             configContent: '',
             savedConfigContent: '',
-            configLoadError: '',
 
             // Palette tokens
             chartColors: [
@@ -233,15 +255,53 @@ createApp({
             const name = (this.adminUsername || 'A').trim();
             return name.charAt(0).toUpperCase() || 'A';
         },
-        pageTitle() {
-            const titles = {
-                dashboard: '仪表盘',
-                rules: '规则管理',
-                blackwhitelist: '黑白名单',
-                logs: '攻击日志',
-                settings: '系统设置'
+        pageTitle() { return this.pages[this.currentPage]; },
+        writing() {
+            return Boolean(this.savingFile || this.togglingRule || this.reloadingConfig || Object.keys(this.blockingIps).length);
+        },
+        apiTone() { return this.apiHealthy === null ? '' : this.apiHealthy ? 'positive' : 'danger-text'; },
+        trendSummary() {
+            const { hours, vuln, cc } = this.dashboardStats.attackTrend;
+            return hours.map((hour, i) => `${hour} 漏洞 ${vuln[i]}、CC ${cc[i]}`).join('；');
+        },
+        typeSummary() {
+            return this.dashboardStats.attackTypesList.map(item => `${item.name} ${item.value} 次`).join('；');
+        },
+        geoSummary() {
+            return this.dashboardStats.attackGeo.slice(0, 10).map(item => `${item.name} ${item.value} 次`).join('；');
+        },
+        radarSummary() {
+            const { labels, values } = this.dashboardStats.attackTargetsRadar;
+            return labels.map((label, i) => `${label} ${values[i]}`).join('；');
+        },
+        trafficSummaries() {
+            const summaries = {};
+            for (const [key, data] of Object.entries(this.trafficProfileData)) {
+                const entries = Object.entries(data);
+                const rows = key === 'topIps' ? entries.sort((a,b) => b[1] - a[1]).slice(0,10) : aggregateTopEntries(entries);
+                summaries[key] = rows.map(([label, count]) => `${label} ${count} 次`).join('；');
+            }
+            return summaries;
+        },
+        securityFacts() {
+            const s = this.dashboardStats.securitySummary;
+            return {
+                '统计周期': this.statsPeriodLabel,
+                '实际阻断': `${this.formatNumber(this.dashboardStats.blockedRequests)} 次`,
+                '最近检测': s.last_attack_time || '—',
+                '首次漏洞检测': s.first_vuln_time || '—',
+                '首次来源': `${s.first_vuln_ip || '—'} · ${s.first_vuln_location || '—'}`,
+                '首次类型': s.first_vuln_type || '—',
+                '高频来源': `${s.top_vuln_ip || '—'} · ${s.top_vuln_location || '—'} · ${s.top_vuln_count || 0} 次 (${s.top_vuln_percent || '0%'})`,
+                '漏洞高峰': `${s.peak_vuln_hour || '—'} · 累计 ${s.peak_vuln_count || 0} 次`,
+                'CC 高峰': `${s.peak_cc_hour || '—'} · 累计 ${s.peak_cc_count || 0} 次`
             };
-            return titles[this.currentPage] || '仪表盘';
+        },
+        apiLabel() {
+            return this.apiHealthy === null ? '正在连接' : this.apiHealthy ? 'API 连接正常' : 'API 连接异常';
+        },
+        modeLabel() {
+            return (this.apiHealthy && { monitor: '监控模式', protection: '防护模式', off: '防护已关闭' }[this.runtimeMode]) || '防护状态未知';
         },
         statsPeriodLabel() {
             switch (this.statsPeriod) {
@@ -277,22 +337,20 @@ createApp({
             if (!this.selectedAttackFilter) return list;
             return list.filter(item => {
                 if (!item) return false;
-                const t = String(item.attack_type || item.type || item.raw_type || item.rule || item.category || '').trim();
-                if (!t) return false;
-                return t.includes(this.selectedAttackFilter) || this.selectedAttackFilter.includes(t);
+                return (item.category || item.category_name || item.attack_type) === this.selectedAttackFilter;
             });
         },
         displayedRecentAttacks() {
             if (!this.isAttacksExpanded) {
                 return this.filteredRecentAttacks.slice(0, 10);
             }
-            return this.filteredRecentAttacks.slice(0, 50);
+            return this.filteredRecentAttacks;
         },
         totalRecentAttacksCount() {
             return this.filteredRecentAttacks.length;
         },
         enabledRulesCount() {
-            return this.rules.filter(r => r.enabled).length;
+            return this.rules.filter(r => r.active).length;
         },
         filteredRules() {
             const kw = (this.ruleFilter.keyword || '').toLowerCase();
@@ -314,17 +372,16 @@ createApp({
             return this.isListDirty('blackIp') || this.isListDirty('whiteIp') || this.isListDirty('whitehost');
         },
         isConfigDirty() {
-            return !this.configLoadError && this.configContent !== this.savedConfigContent;
+            return this.configContent !== this.savedConfigContent;
         },
-        configLineCount() {
-            if (!this.configContent) return 0;
-            return this.configContent.split(/\r?\n/).length;
+        logParams() {
+            return new URLSearchParams(this.logQuery).toString();
         },
         filteredLogs() {
             const kw = this.logKeyword.toLowerCase();
             if (!kw) return this.logs;
             return this.logs.filter(log => {
-                const haystack = `${log.ip || ''} ${log.ip_location || ''} ${log.attack_type || ''} ${log.category_name || ''} ${log.audit_reason || ''} ${log.request_uri || ''} ${log.http_method || ''}`;
+                const haystack = [log.ip, log.ip_location, log.host || log.headers?.host, log.attack_type, log.category_name, log.audit_reason, log.request_uri, log.http_method].join(' ');
                 return haystack.toLowerCase().includes(kw);
             });
         },
@@ -341,7 +398,7 @@ createApp({
                 reason: raw.audit_reason,
                 rule: raw.rule_match,
                 hits: raw.rule_hits,
-                disposition: raw.action ? this.getAttackDisposition(obj).label : '',
+                disposition: this.getAttackDisposition(obj).label,
                 attackType: this.isAuditLog(raw) ? (raw.category_name || '审计留档') : (obj.attack_type || obj.type || raw.category_name || raw.attack_type || '安全事件'),
                 host: obj.host || headers.host || raw.host || '-',
                 method: obj.method || raw.http_method || 'GET',
@@ -358,33 +415,20 @@ createApp({
         closeSidebar() {
             this.isSidebarOpen = false;
         },
-        handleKeydown(e) {
-            if (this.confirmDialog.show) {
-                if (e.key === 'Escape' || e.key === 'Esc') {
-                    e.preventDefault();
-                    this.resolveConfirm(false);
-                } else if (e.key === 'Enter') {
-                    e.preventDefault();
-                    this.resolveConfirm(true);
-                }
-                return;
-            }
-            if (e.key === 'Escape' || e.key === 'Esc') {
-                if (this.modal.show) {
-                    this.modal.show = false;
-                } else if (this.isSidebarOpen) {
-                    this.isSidebarOpen = false;
-                }
-            }
+        updateLayout() {
+            this.desktop = desktop.matches;
+            if (this.desktop) this.closeSidebar();
+            this.resizeCharts();
         },
+        closeModal() { this.modal.show = false; },
         handleBeforeUnload(e) {
-            if (this.hasAnyListDirty || this.isConfigDirty) {
+            if (this.hasAnyListDirty || this.isConfigDirty || this.writing) {
                 e.preventDefault();
                 e.returnValue = '';
             }
         },
         handleHashChange() {
-            const hashPage = (window.location.hash || '').replace(/^#/, '');
+            const hashPage = window.location.hash.slice(1) || 'dashboard';
             if (VALID_PAGES.includes(hashPage) && hashPage !== this.currentPage) {
                 this.switchPage(hashPage, true);
             }
@@ -392,6 +436,7 @@ createApp({
 
         // --- Confirm Dialog ---
         openConfirm({ title, message, confirmText = '确定', cancelText = '取消', danger = false }) {
+            if (this.confirmDialog.show) return Promise.resolve(false);
             return new Promise((resolve) => {
                 this.confirmDialog = {
                     show: true,
@@ -514,8 +559,9 @@ createApp({
                     ta.style.opacity = '0';
                     document.body.appendChild(ta);
                     ta.select();
-                    document.execCommand('copy');
-                    document.body.removeChild(ta);
+                    const copied = document.execCommand('copy');
+                    ta.remove();
+                    if (!copied) throw new Error('复制命令未执行');
                 }
                 this.modalCopied = true;
                 clearTimeout(this.modalCopyTimer);
@@ -548,30 +594,26 @@ createApp({
                     headers: headers
                 });
 
-                let data = {};
-                try {
-                    data = await response.json();
-                } catch (_) {
-                    data = {};
+                if (response.status === 401) {
+                    sessionStorage.removeItem('csrf_token');
+                    window.location.href = 'login.html';
+                    return null;
                 }
-
-                if (!response.ok) {
-                    if (response.status === 401) {
-                        sessionStorage.removeItem('csrf_token');
-                        window.location.href = 'login.html';
-                        return null;
-                    }
-                    const errorMsg = data.data?.message || data.message || `请求失败 (HTTP ${response.status})`;
-                    throw new Error(errorMsg);
+                const envelope = await response.json();
+                const data = envelope?.data;
+                this.apiHealthy = response.status < 500 && envelope?.code === response.status && data != null;
+                if (!response.ok || envelope?.code !== 200 || data == null) {
+                    throw new Error(data?.message || (response.ok ? '服务响应格式错误' : `请求失败 (HTTP ${response.status})`));
                 }
-
-                this.apiHealthy = true;
-                return data.data !== undefined ? data.data : data;
+                if (data.success === false) throw new Error(data.message || '操作未执行，请刷新核对');
+                if (method !== 'GET' && url !== '/api/logout' && data.success !== true) {
+                    throw new Error('未收到保存成功的确认，请刷新核对');
+                }
+                return data;
             } catch (error) {
-                console.error('API Request Error:', url, error);
-                if (error instanceof TypeError) {
-                    this.apiHealthy = false;
-                }
+                if (error.name === 'AbortError' || options.signal?.aborted) throw error;
+                if (error instanceof TypeError || error instanceof SyntaxError) this.apiHealthy = false;
+                if (error instanceof SyntaxError) error = new Error('接口未返回有效 JSON');
                 if (!silent) this.showToast(error.message || '网络请求异常', 'error');
                 throw error;
             } finally {
@@ -592,22 +634,21 @@ createApp({
             return isNaN(date.getTime()) ? dateStr : date.toLocaleString('zh-CN');
         },
         isAuditLog(log) {
-            return Boolean(log && (log.audit_only === true || log.is_attack === false || log.attack_type === 'Request Audited'));
+            return Boolean(log && (log.audit_only === true || log.action === 'audit' || log.is_attack === false || log.attack_type === 'Request Audited'));
         },
         getAttackDisposition(attack) {
-            if (!attack) return { label: '403 阻断', cls: 'bg-rose-100 text-rose-800' };
             const raw = (attack.raw && typeof attack.raw === 'object') ? attack.raw : attack;
-            if (raw.audit_only === true || attack.audit_only === true || attack.attack_type === 'Request Audited') {
+            if (this.isAuditLog(raw) || raw.action === 'audit') {
                 return { label: '审计留档', cls: 'bg-sky-100 text-sky-800' };
             }
             if (raw.action === 'monitor') return { label: '监控记录', cls: 'bg-sky-100 text-sky-800' };
             if (raw.action === 'allow') return { label: '计分放行', cls: 'bg-amber-100 text-amber-800' };
-            if (raw.action === 'block') return { label: '403 阻断', cls: 'bg-rose-100 text-rose-800' };
+            if (raw.action === 'block') return { label: '已阻断', cls: 'bg-rose-100 text-rose-800' };
             const t = String(attack.attack_type || attack.type || attack.category || '');
             if (t.includes('人机') || raw.action === 'challenge') {
                 return { label: '人机挑战', cls: 'bg-amber-100 text-amber-800' };
             }
-            return { label: '403 阻断', cls: 'bg-rose-100 text-rose-800' };
+            return { label: '未标明', cls: 'bg-slate-100 text-slate-700' };
         },
 
         // --- Navigation ---
@@ -618,6 +659,12 @@ createApp({
                 return;
             }
 
+            if (this.writing || this.confirmDialog.show || layers.some(layer => layer.root.classList.contains('editor-layer'))) {
+                if (fromHash) history.replaceState(null, '', `#${this.currentPage}`);
+                if (this.writing) this.showToast('请等待当前操作完成', 'info');
+                return;
+            }
+            if (this.modal.show) this.closeModal();
             const leavingDirtyLists = this.currentPage === 'blackwhitelist' && this.hasAnyListDirty;
             const leavingDirtySettings = this.currentPage === 'settings' && this.isConfigDirty;
             if (leavingDirtyLists || leavingDirtySettings) {
@@ -638,8 +685,11 @@ createApp({
                 }
             }
 
+            if (leavingDirtyLists) Object.assign(this.listContents, this.savedListContents);
+            if (leavingDirtySettings) this.configContent = this.savedConfigContent;
             this.currentPage = page;
             this.closeSidebar();
+            window.scrollTo(0, 0);
             if (!fromHash && window.location.hash !== `#${page}`) {
                 window.location.hash = `#${page}`;
             }
@@ -654,12 +704,10 @@ createApp({
         },
         switchDashboardTab(tab) {
             this.dashboardTab = tab;
+            this.selectedAttackFilter = '';
+            this.isAttacksExpanded = false;
             this.$nextTick(() => {
-                if (tab === 'traffic') {
-                    this.renderTrafficCharts();
-                } else {
-                    this.renderThreatCharts();
-                }
+                this.renderDashboardCharts();
                 this.resizeCharts();
             });
         },
@@ -684,7 +732,7 @@ createApp({
         resizeCharts() {
             const legendPos = this.getDoughnutLegendPosition();
             Object.entries(this.chartInstances).forEach(([key, chart]) => {
-                if (!chart) return;
+                if (!chart || !chart.canvas.getClientRects().length) return;
                 if (chart.config?.type === 'doughnut' && chart.options?.plugins?.legend) {
                     if (chart.options.plugins.legend.position !== legendPos) {
                         chart.options.plugins.legend.position = legendPos;
@@ -703,13 +751,13 @@ createApp({
                     await this.loadRules();
                     break;
                 case 'blackwhitelist':
-                    await this.loadBlackWhiteLists();
+                    await Promise.all(Object.keys(this.listContents).map(file => this.loadFile(file)));
                     break;
                 case 'logs':
                     await this.loadLogs();
                     break;
                 case 'settings':
-                    await this.loadConfig();
+                    await this.loadFile('waf.conf');
                     break;
             }
         },
@@ -717,6 +765,8 @@ createApp({
         // --- Dashboard Methods ---
         changeStatsPeriod(period) {
             this.statsPeriod = period;
+            this.selectedAttackFilter = '';
+            this.isAttacksExpanded = false;
             this.loadDashboardData(false);
         },
         getMaliciousIpsCount(tab) {
@@ -726,9 +776,20 @@ createApp({
         },
         async loadDashboardData(silent = false) {
             this.autoRefreshCountdown = this.autoRefreshInterval;
+            const id = ++this.statsRequest;
+            const period = this.statsPeriod;
+            this.statsController?.abort();
+            const controller = new AbortController();
+            this.statsController = controller;
+            this.statsError = '';
+            if (!silent) this.startLoadingIndicator();
             try {
-                const stats = await this.apiRequest(`/api/stats?period=${encodeURIComponent(this.statsPeriod)}`, {}, silent);
-                if (!stats || typeof stats !== 'object') return;
+                const stats = await this.apiRequest(`/api/stats?period=${encodeURIComponent(period)}`, { signal: controller.signal }, true);
+                if (id !== this.statsRequest || stats === null) return;
+                if (stats.period !== period || !Number.isFinite(stats.total_requests)) throw new Error('统计数据格式错误');
+                this.loadedPeriod = period;
+                this.runtimeMode = stats.runtime_mode;
+                this.statsError = '';
 
                 const toArray = (val) => Array.isArray(val) ? val : [];
 
@@ -832,18 +893,14 @@ createApp({
                     }
                 }
 
-                this.$nextTick(() => {
-                    if (this.currentPage === 'dashboard') {
-                        if (this.dashboardTab === 'threat') {
-                            this.renderThreatCharts();
-                        } else {
-                            this.renderTrafficCharts();
-                        }
-                    }
-                });
+                this.$nextTick(this.renderDashboardCharts);
 
             } catch (error) {
-                console.error('Failed to load dashboard data:', error);
+                if (id !== this.statsRequest) return;
+                this.runtimeMode = '';
+                this.statsError = error.message;
+            } finally {
+                if (!silent) this.stopLoadingIndicator();
             }
         },
 
@@ -854,11 +911,17 @@ createApp({
             }
         },
 
-        renderThreatCharts() {
-            this.drawAttackTypeChart();
-            this.drawRadarChart();
-            this.drawLineTrendChart();
-            this.drawGeoBarChart();
+        renderDashboardCharts() {
+            if (this.currentPage !== 'dashboard' || this.loadedPeriod !== this.statsPeriod) return;
+            if (this.dashboardTab === 'traffic') {
+                this.renderTrafficCharts();
+            } else if (this.dashboardTab === 'overview') {
+                this.drawAttackTypeChart();
+                this.drawLineTrendChart();
+            } else {
+                this.drawRadarChart();
+                this.drawGeoBarChart();
+            }
         },
 
         // 1. 攻击类型环形图 (Doughnut)
@@ -1361,7 +1424,7 @@ createApp({
                 this.selectedAttackFilter = typeName;
                 const target = document.getElementById('highRiskIncidentsSection');
                 if (target) {
-                    target.scrollIntoView({ behavior: 'smooth' });
+                    target.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
                 }
             }
         },
@@ -1377,11 +1440,11 @@ createApp({
         },
         async addIpToBlacklist(ipItem) {
             const ip = (typeof ipItem === 'string' ? ipItem : ipItem?.ip || '').trim();
-            if (!ip || this.blockingIps[ip]) return;
+            if (!ip || this.writing || this.isAuditLog(ipItem)) return;
 
             const confirmed = await this.openConfirm({
                 title: '加入 IP 黑名单',
-                message: `确定要将恶意 IP [${ip}] 添加至黑名单并立即阻断其所有访问吗？`,
+                message: `将 ${ip} 加入黑名单？保存后名单立即更新。`,
                 confirmText: '确认加黑',
                 cancelText: '取消',
                 danger: true
@@ -1390,31 +1453,14 @@ createApp({
 
             this.blockingIps[ip] = true;
             try {
-                const fileData = await this.apiRequest('/api/read-file?file=blackIp');
-                const content = typeof fileData === 'string'
-                    ? fileData
-                    : (fileData && typeof fileData.content === 'string' ? fileData.content : '');
-                const lines = content.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-                if (lines.includes(ip)) {
-                    this.showToast(`IP ${ip} 已在黑名单列表中`, 'info');
-                    this.markIpBlockedLocally(ip, ipItem);
-                    return;
-                }
-                lines.push(ip);
-                const newContent = lines.join('\n') + '\n';
-                await this.apiRequest('/api/save-file', {
-                    method: 'POST',
-                    body: JSON.stringify({ file: 'blackIp', content: newContent })
-                });
-
+                const result = await this.apiRequest('/api/blacklist', {
+                    method: 'POST', body: JSON.stringify({ ip })
+                }, true);
+                if (!result) return;
                 this.markIpBlockedLocally(ip, ipItem);
-                if (!this.isListDirty('blackIp')) {
-                    this.listContents.blackIp = newContent;
-                    this.savedListContents.blackIp = newContent;
-                }
-                this.showToast(`已将恶意 IP ${ip} 加入黑名单，防护即时生效`, 'success');
+                this.showToast(`已将 ${ip} 加入黑名单`, 'success');
             } catch (err) {
-                this.showToast(`加入黑名单失败: ${err.message}`, 'error');
+                this.showToast(`加入黑名单失败：${err.message}`, 'error');
             } finally {
                 delete this.blockingIps[ip];
             }
@@ -1429,6 +1475,7 @@ createApp({
                     });
                 }
             });
+            this.logs.forEach(item => { if (item.ip === ip && !this.isAuditLog(item)) item.is_blocked = true; });
             const rec = this.dashboardStats.recentAttacks;
             if (Array.isArray(rec)) {
                 rec.forEach(item => {
@@ -1438,7 +1485,7 @@ createApp({
         },
         viewAttackDetail(attack) {
             this.modal.title = `安全事件明细 [${attack.attack_type || attack.type || attack.raw_type || attack.rule || '安全事件'}]`;
-            this.modal.content = JSON.stringify(attack, null, 2);
+            this.modal.content = JSON.stringify(attack.raw || attack, null, 2);
             this.modal.type = 'log';
             this.modal.rawObject = attack;
             this.modalCopied = false;
@@ -1447,46 +1494,50 @@ createApp({
 
         // --- Rules Methods ---
         async loadRules() {
+            if (this.loadingRules || this.writing) return;
+            this.loadingRules = true;
+            this.rulesError = '';
             try {
-                const rulesData = await this.apiRequest('/api/rules');
-                if (!rulesData || typeof rulesData !== 'object') {
-                    this.rules = [];
-                    return;
-                }
-                this.rules = Object.entries(rulesData).map(([key, rule]) => ({
-                    key: key,
-                    file: rule.file || (key + '.lua'),
-                    name: rule.name || key,
-                    desc: rule.desc || '',
-                    level: rule.level || 'medium',
-                    position: rule.position || 'uri,body',
-                    enabled: rule.enabled !== false
+                const data = await this.apiRequest('/api/rules', {}, true);
+                if (data === null) return;
+                if (typeof data !== 'object' || Array.isArray(data)) throw new Error('规则列表格式错误');
+                this.rules = Object.entries(data).map(([key, rule]) => ({
+                    ...rule, name: rule.name || key, file: rule.file || `${key}.lua`,
+                    active: rule.enabled, enabled: rule.saved_enabled ?? rule.enabled,
+                    readable: typeof rule.saved_enabled === 'boolean', error: ''
                 }));
+                if (this.rules.every(rule => rule.readable)) {
+                    this.setPendingReload(this.pendingConfig || this.rules.some(rule => rule.enabled !== rule.active));
+                }
             } catch (error) {
-                console.error('加载规则失败:', error);
                 this.rules = [];
+                this.rulesError = error.message;
+            } finally {
+                this.loadingRules = false;
             }
         },
-        async toggleRule(file, enabled) {
-            if (this.togglingRules[file]) return;
-            this.togglingRules[file] = true;
+        async toggleRule(rule, enabled) {
+            if (this.writing || this.loadingRules || !rule.readable) return;
+            this.togglingRule = rule.file;
+            rule.error = '';
             try {
-                const result = await this.apiRequest(`/api/rules/${file}`, {
-                    method: 'PUT',
-                    body: JSON.stringify({ enabled })
-                });
-                if (result === null) return;
-                this.setPendingReload(true);
-                this.showToast(`规则已${enabled ? '启用' : '禁用'}，请点击顶部横幅重载配置生效`, 'success');
+                const result = await this.apiRequest(`/api/rules/${rule.file}`, {
+                    method: 'PUT', body: JSON.stringify({ enabled })
+                }, true);
+                if (!result) return;
+                rule.enabled = enabled;
+                this.setPendingReload(this.rules.some(item => item.enabled !== item.active) || this.pendingConfig);
+                this.showToast(rule.active === enabled ? '已恢复当前运行值' : '规则已保存，重载后生效', 'success');
             } catch (error) {
-                await this.loadRules();
+                rule.error = `保存失败：${error.message}`;
             } finally {
-                delete this.togglingRules[file];
+                this.togglingRule = '';
             }
         },
         async viewRule(file) {
             try {
                 const data = await this.apiRequest(`/api/rules/${file}`);
+                if (data === null || this.currentPage !== 'rules') return;
                 this.modal.title = `规则源文件: ${file}`;
                 this.modal.content = data?.content || '';
                 this.modal.type = 'rule';
@@ -1498,131 +1549,92 @@ createApp({
             }
         },
         async reloadConfig() {
-            if (this.reloadingConfig) return;
+            if (this.writing || this.loadingRules || this.isConfigDirty) return;
             this.reloadingConfig = true;
+            this.runtimeMode = '';
             try {
-                const result = await this.apiRequest('/api/reload-config', { method: 'POST' });
-                if (result === null) return;
+                const result = await this.apiRequest('/api/reload-config', { method: 'POST' }, true);
+                if (!result) return;
+                this.pendingConfig = false;
+                sessionStorage.removeItem('waf_pending_config');
                 this.setPendingReload(false);
-                this.showToast((result && result.message) || 'WAF 配置已成功重载生效', 'success');
+                this.showToast('配置已重载并广播至各工作进程', 'success');
             } catch (error) {
-                // apiRequest already displayed toast
+                this.showToast(`重载失败：${error.message}`, 'error');
+                return;
             } finally {
                 this.reloadingConfig = false;
             }
+            if (this.currentPage === 'rules') await this.loadRules();
+            if (this.currentPage === 'dashboard') await this.loadDashboardData();
         },
 
-        // --- Lists Methods ---
-        getListCount(fileKey) {
-            const text = this.listContents[fileKey] || '';
-            return text.split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('#')).length;
-        },
-        isListDirty(fileKey) {
-            return (this.listContents[fileKey] || '') !== (this.savedListContents[fileKey] || '');
-        },
-        validateListContent(fileKey, text) {
-            const lines = (text || '').split(/\r?\n/);
-            const invalid = [];
-            const validator = fileKey === 'whitehost' ? isValidHost : isValidIpOrCidr;
-            lines.forEach((rawLine, index) => {
-                const line = rawLine.trim();
-                if (!line || line.startsWith('#')) return;
-                if (!validator(line)) {
-                    invalid.push(`第 ${index + 1} 行 (${line})`);
-                }
-            });
-            return invalid;
-        },
-        cleanList(fileKey) {
-            const raw = this.listContents[fileKey] || '';
-            const seen = new Set();
-            const cleaned = [];
-            let removedDuplicates = 0;
-
-            raw.split(/\r?\n/).forEach(line => {
-                const trimmed = line.trim();
-                if (!trimmed) return;
-                if (trimmed.startsWith('#')) {
-                    cleaned.push(trimmed);
-                    return;
-                }
-                if (seen.has(trimmed)) {
-                    removedDuplicates++;
-                    return;
-                }
-                seen.add(trimmed);
-                cleaned.push(trimmed);
-            });
-
-            this.listContents[fileKey] = cleaned.length ? cleaned.join('\n') + '\n' : '';
-            this.listErrors[fileKey] = '';
-            this.showToast(
-                removedDuplicates > 0 ? `已清理空行并去除 ${removedDuplicates} 条重复项` : '已完成空行整理',
-                'info',
-                2200
-            );
-        },
-        async saveListWithValidation(fileKey) {
-            const content = this.listContents[fileKey] || '';
-            const invalid = this.validateListContent(fileKey, content);
-            if (invalid.length > 0) {
-                const sample = invalid.slice(0, 3).join('、') + (invalid.length > 3 ? ` 等 ${invalid.length} 处` : '');
-                const label = fileKey === 'whitehost' ? '域名格式' : 'IP / CIDR 格式';
-                this.listErrors[fileKey] = `发现无效${label}：${sample}`;
-                this.showToast(`保存前校验未通过：${this.listErrors[fileKey]}`, 'warning', 4500);
-                return;
-            }
-            this.listErrors[fileKey] = '';
-            await this.saveFile(fileKey, content);
-        },
-        async loadBlackWhiteLists() {
+        // 各文件独立读取；只有本轮成功返回的内容可以成为保存基线。
+        async loadFile(file) {
+            const request = (this.fileRequests[file] || 0) + 1;
+            this.fileRequests[file] = request;
+            this.fileStates[file] = 'loading';
+            this.fileErrors[file] = '';
             try {
-                const [blacklist, whitelist, hostlist] = await Promise.all([
-                    this.apiRequest('/api/read-file?file=blackIp').catch(() => ''),
-                    this.apiRequest('/api/read-file?file=whiteIp').catch(() => ''),
-                    this.apiRequest('/api/read-file?file=whitehost').catch(() => '')
-                ]);
-                const toText = (res) => {
-                    if (typeof res === 'string') return res;
-                    if (res && typeof res === 'object' && typeof res.content === 'string') return res.content;
-                    return '';
-                };
-                const b = toText(blacklist);
-                const w = toText(whitelist);
-                const h = toText(hostlist);
-                this.listContents.blackIp = b;
-                this.listContents.whiteIp = w;
-                this.listContents.whitehost = h;
-                this.savedListContents.blackIp = b;
-                this.savedListContents.whiteIp = w;
-                this.savedListContents.whitehost = h;
-                this.listErrors = { blackIp: '', whiteIp: '', whitehost: '' };
+                const data = await this.apiRequest(`/api/read-file?file=${file}`, {}, true);
+                if (this.fileRequests[file] !== request || data === null) return;
+                if (typeof data.content !== 'string' || (file === 'waf.conf' && !data.content.trim())) {
+                    throw new Error('文件内容格式错误');
+                }
+                if (file === 'waf.conf') {
+                    this.configContent = this.savedConfigContent = data.content;
+                } else {
+                    this.listContents[file] = this.savedListContents[file] = data.content;
+                }
+                this.fileStates[file] = 'ready';
             } catch (error) {
-                this.showToast('加载黑白名单失败', 'error');
+                if (this.fileRequests[file] !== request) return;
+                this.fileStates[file] = 'error';
+                this.fileErrors[file] = error.message;
             }
         },
-        async saveFile(file, content) {
-            if (this.savingFiles[file]) return;
-            this.savingFiles[file] = true;
+        isListDirty(file) {
+            return this.listContents[file] !== this.savedListContents[file];
+        },
+        async saveFile(file) {
+            if (this.writing || this.fileStates[file] !== 'ready') return;
+            const config = file === 'waf.conf';
+            if (config ? !this.isConfigDirty : !this.isListDirty(file)) return;
+            const content = config ? this.configContent : this.listContents[file];
+            if (!config) {
+                const before = listEntries(this.savedListContents[file]);
+                const after = listEntries(content);
+                let deleted = 0;
+                for (const entry of before) if (!after.has(entry)) deleted++;
+                if (deleted && (deleted >= 10 || deleted * 2 >= before.size)) {
+                    const accepted = await this.openConfirm({
+                        title: after.size ? '确认批量删除名单项？' : '确认清空名单？',
+                        message: `本次将删除 ${deleted} 条，保存后共 ${after.size} 条。名单会立即更新。`,
+                        confirmText: '确认保存', danger: true
+                    });
+                    if (!accepted || this.listContents[file] !== content) return;
+                }
+            }
+            this.savingFile = file;
             try {
                 const result = await this.apiRequest('/api/save-file', {
-                    method: 'POST',
-                    body: JSON.stringify({ file, content })
-                });
-                if (result === null) return;
-                const hotReloadFiles = ['blackIp', 'whiteIp', 'whitehost'];
-                if (hotReloadFiles.includes(file)) {
-                    this.savedListContents[file] = content;
-                    this.showToast(`文件 ${file} 已保存并即时生效`, 'success');
-                } else {
+                    method: 'POST', body: JSON.stringify({ file, content })
+                }, true);
+                if (!result) return;
+                if (config) {
                     this.savedConfigContent = content;
+                    this.pendingConfig = true;
+                    sessionStorage.setItem('waf_pending_config', 'true');
                     this.setPendingReload(true);
-                    this.showToast(`文件 ${file} 已保存，请点击顶部横幅重载配置使其生效`, 'success');
+                    this.showToast('配置已保存，重载后生效', 'success');
+                } else {
+                    this.savedListContents[file] = content;
+                    this.showToast('名单已保存并即时更新', 'success');
                 }
             } catch (error) {
-                // apiRequest already displayed toast
+                this.showToast(`保存失败：${error.message}`, 'error');
             } finally {
-                this.savingFiles[file] = false;
+                this.savingFile = '';
             }
         },
 
@@ -1633,21 +1645,29 @@ createApp({
         },
         async loadLogs() {
             const queryId = ++this.logQueryId;
+            if (!this.logQuery.date) {
+                this.logError = '请选择查询日期';
+                this.logsLoading = false;
+                return;
+            }
+            const params = this.logParams;
+            this.logsLoading = true;
+            this.logError = '';
+            this.logs = [];
             try {
-                const limit = Number(this.logQuery.limit) || 100;
-                const logsData = await this.apiRequest(
-                    `/api/logs?host=${encodeURIComponent(this.logQuery.host)}&date=${encodeURIComponent(this.logQuery.date)}&limit=${limit}&kind=${this.logQuery.kind}`
-                );
-                if (queryId !== this.logQueryId) return;
-                let parsedLogs = [];
-                if (Array.isArray(logsData)) {
-                    parsedLogs = logsData.map(line => {
-                        try { return typeof line === 'string' ? JSON.parse(line) : line; } catch (e) { return null; }
-                    }).filter(log => log !== null);
-                }
-                this.logs = parsedLogs;
+                const data = await this.apiRequest(`/api/logs?${params}`, {}, true);
+                if (queryId !== this.logQueryId || data === null) return;
+                if (!Array.isArray(data) && (typeof data !== 'object' || Object.keys(data).length)) throw new Error('日志格式错误');
+                this.logs = Array.from(data, line => {
+                    const log = typeof line === 'string' ? JSON.parse(line) : line;
+                    if (!log || typeof log !== 'object') throw new Error('日志内容无效');
+                    return log;
+                });
+                this.appliedQuery = params;
             } catch (error) {
-                if (queryId === this.logQueryId) this.logs = [];
+                if (queryId === this.logQueryId) this.logError = error instanceof SyntaxError ? '日志内容无法解析' : error.message;
+            } finally {
+                if (queryId === this.logQueryId) this.logsLoading = false;
             }
         },
         viewLogDetail(log) {
@@ -1659,34 +1679,11 @@ createApp({
             this.modal.show = true;
         },
 
-        // --- Settings Methods ---
-        async loadConfig() {
-            this.configLoadError = '';
-            try {
-                const data = await this.apiRequest('/api/read-file?file=waf.conf');
-                if (data === null) return; // 401 redirected
-                const text = typeof data === 'string'
-                    ? data
-                    : (data && typeof data.content === 'string' ? data.content : '');
-                this.configContent = text;
-                this.savedConfigContent = text;
-            } catch (error) {
-                this.configLoadError = error.message || '无法读取 conf.d/waf.conf，请检查后端权限或服务状态';
-            }
-        },
-
-        // --- Auth ---
-        async checkAuth() {
-            try {
-                await this.apiRequest('/api/stats', {}, true);
-            } catch (error) {
-                window.location.href = 'login.html';
-            }
-        },
         async logout() {
+            if (this.writing) return;
             const confirmed = await this.openConfirm({
                 title: '退出管理控制台',
-                message: '确定要安全退出当前管理员会话吗？',
+                message: this.isConfigDirty || this.hasAnyListDirty ? '退出将放弃未保存的编辑，是否继续？' : '确定退出当前会话吗？',
                 confirmText: '退出登录',
                 cancelText: '取消',
                 danger: true
@@ -1697,7 +1694,8 @@ createApp({
                 await this.apiRequest('/api/logout', { method: 'POST' });
                 sessionStorage.removeItem('csrf_token');
                 sessionStorage.removeItem('admin_username');
-                sessionStorage.removeItem(PENDING_RELOAD_KEY);
+                this.configContent = this.savedConfigContent;
+                Object.assign(this.listContents, this.savedListContents);
                 window.location.href = 'login.html';
             } catch (error) {
                 // apiRequest already displayed toast
@@ -1705,7 +1703,7 @@ createApp({
         }
     },
     mounted() {
-        this.checkAuth();
+        if (matchMedia('(prefers-reduced-motion: reduce)').matches) Chart.defaults.animation = false;
         this.loadPageData(this.currentPage);
 
         // 30s auto-refresh countdown timer for dashboard
@@ -1720,8 +1718,7 @@ createApp({
             }
         }, 1000);
 
-        window.addEventListener('resize', this.resizeCharts);
-        window.addEventListener('keydown', this.handleKeydown);
+        window.addEventListener('resize', this.updateLayout);
         window.addEventListener('hashchange', this.handleHashChange);
         window.addEventListener('beforeunload', this.handleBeforeUnload);
     },
@@ -1731,9 +1728,10 @@ createApp({
         if (this.loadingDelayTimer) clearTimeout(this.loadingDelayTimer);
         Object.values(this.toastTimers).forEach(t => clearTimeout(t));
         Object.keys(this.chartInstances).forEach(k => this.destroyChart(k));
-        window.removeEventListener('resize', this.resizeCharts);
-        window.removeEventListener('keydown', this.handleKeydown);
+        window.removeEventListener('resize', this.updateLayout);
         window.removeEventListener('hashchange', this.handleHashChange);
         window.removeEventListener('beforeunload', this.handleBeforeUnload);
     }
-}).mount('#app');
+});
+app.directive('layer', Layer);
+app.mount('#app');

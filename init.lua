@@ -125,7 +125,9 @@ end
 function validate_config_content(content)
     local config, err = parse_config_text(content)
     if not config then return false, err end
-    return validate_config_table(config)
+    local valid, reason = validate_config_table(config)
+    if not valid then return false, reason end
+    return true, nil, config
 end
 
 -- 加载 IP 列表
