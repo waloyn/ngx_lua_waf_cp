@@ -153,7 +153,7 @@ geo_private_action = "allow" # 私网来源：allow / deny
 - 人机挑战通行 Cookie 不豁免区域策略；验证提交端点也检查区域，区域拒绝不下发挑战、不累计攻击评分、不自动封禁 IP。
 - 客户端 IP 沿用可信代理/CDN 解析，不接受客户端提交的国家/地区头。
 - 需要 `lua-resty-maxminddb`、其原生 `libmaxminddb` 依赖及 `conf.d/GeoLite2-Country.mmdb`。启用时预检失败会拒绝加载；后台重载失败保留旧策略。运行中查询异常直接 403，不按“无记录”放行。状态接口 `GET /api/geo-status` 需登录，仅反映处理该请求的工作进程。
-- 配置通过共享版本号通知各 worker 在后续请求刷新，不是所有 worker 同时切换；失败 worker 保留旧状态并记录错误。更换数据库或 Lua 代码后须由运维重载 Nginx。
+- `database` 显示数据库构建日期（UTC）、天数和更新状态。`stale` 表示构建已满 90 天，仅提示更新，不代表查询失败。定期从授权渠道获取新库，替换前备份，运维检查并重载 Nginx 后核对日期、可用性和代表性地区；失败则恢复备份并重载。仅点后台重载不会更换已打开的数据库。
 - “安全事件 → 区域访问控制”提供独立日志，记录国家代码、策略、原因和版本，不采集正文或查询串，不提供一键加黑。日志按 IP/原因节流；实际区域拒绝数不节流，纳入实际阻断但不纳入攻击、CC 或攻击源统计。关闭 `statistics` 时仍拦截并记录日志，但不累计计数。
 
 定向回归：`python tools/test_geo.py`；读取实际数据库的附加检查：`python tools/test_geo.py --real-db`（需 Python `maxminddb`）。离线回归需要现有测试依赖 `lupa`，不是原生 OpenResty 验证。
@@ -164,11 +164,10 @@ geo_private_action = "allow" # 私网来源：allow / deny
 - 站点隔离由 Nginx 的 server/location 配置完成；未知 Host 应由默认虚拟主机拒绝。
 
 #### 名单热更新机制
-- 各 worker 拥有独立 Lua VM,名单内存副本互不可见
-- `nova_waf` 共享字典维护单调递增版本号 `__waf_lists_version`
-- 管理后台保存名单后由 `notify_lists_changed()` 做 `incr` 广播
-- 每个请求在 `Waf:process()` 入口调用 `ensure_lists_fresh()`,版本号变化才重读磁盘,常态仅一次 O(1) 共享字典读取
-- 重载失败不推进本地版本号,下次请求自动重试,避免瞬时 IO 异常清空名单
+- 所有后台写入和发布共用一把锁。保存配置或规则只改磁盘草稿；名单保存单独发布，不会顺带发布其他草稿。
+- `nova_waf_publish` 保存校验后的配置、规则、名单和索引。发布成功才切换版本；各 worker 在后续请求中读取同一份快照，不重新读取可变的草稿。更新失败仍使用旧版本并重试。
+- `GET /api/geo-status` 返回 `publication.published`（已发布版本）、`applied`（当前 worker 已应用版本）和 `digest`（已应用快照摘要）。这是当前进程的状态，不代表所有进程均已更新。
+- 保留共享内存的平滑重载沿用已发布快照。**冷启动则读取磁盘**，停机前应处理所有待发布草稿，并备份已知可用的配置、规则及名单。
 
 ### 3. 工作模式
 
@@ -244,9 +243,9 @@ flowchart TD
     BEHAVIOR -->|protection 需要挑战| BEHCHAL{导航请求且挑战下发成功?}
     BEHCHAL -->|是| PAGE
     BEHCHAL -->|否| DENY
-    SIZE -->|protection 超限| DENY
+    SIZE -->|protection 正文超限| LARGE
     SIZE -->|未拒绝| SCAN[受限读取正文；URI、请求头和正文归一化；JSON、表单与文件分流扫描]
-    SCAN -->|protection 读取或单文件扫描超限| LARGE[413，结束本次请求]
+    SCAN -->|protection 正文、JSON 复杂度或单文件扫描超限| LARGE[413，结束本次请求]
     SCAN --> RESULT[评分命中、观察项或解析异常：按规则及模式处置]
     RESULT -->|protection 达阻断条件或正则执行异常| DENY
     RESULT -->|未拒绝| AUDIT[记录命中或按需审计；monitor 解析失败可停止扫描但不阻断]
@@ -288,7 +287,7 @@ flowchart TD
 - 验证端点先执行适用的区域检查，再判断模式；因此 monitor 下区域拒绝为 403，区域允许为 404。off 下该端点也为 404，不进入业务处理。IP 白名单只豁免验证入口的区域检查，不能代替答案验证。
 - 验证请求不进入普通 CC、行为和内容规则链；验证器有独立提交限流和 4 KiB 正文上限。普通验证请求不计入业务请求数；被区域拒绝的验证请求会累计请求数与区域拒绝数。
 - 通行凭据不重置 CC 窗口或挑战升级历史；已通过挑战仍超出相应 CC 限额时直接 429。`cc_challenge_ttl = 0` 时验证成功仍可 303 回跳，但不获得 Cookie 豁免。
-- 大小限制的状态码由层级决定：Nginx 自身可返回 413，WAF 请求大小预检查为 403，实际正文读取／单文件扫描超限为 413。monitor 无法绕过 Nginx 自身限制。
+- WAF 与 Nginx 的 5 MiB 上限均指正文，不含请求行与头，含 multipart 封装。防护模式下正文、单文件扫描或 JSON 复杂度超限返回 413；JSON 超限单独计入 `json_limit_requests`，不计攻击分，建议拆分批次。monitor 只记录，不能绕过 Nginx 自身限制。
 - 区域拒绝不读取正文、不累计攻击分。CC／行为事件的日志及攻击统计可节流；区域实际拒绝数不受日志节流影响。响应状态码统计与业务请求／阻断统计是不同口径。
 - 普通请求通过后，才可能执行上游业务；验证成功只是要求浏览器重发请求，不代表原地址已被 WAF 放行。
 
@@ -349,7 +348,7 @@ local normalized = decoder.unescape(input, max_decode_count)
 - 规则文件仅支持纯数据表（`return {...}` 或 `local _M = {...}; return _M`）；禁止函数、条件、循环和任意 Lua 执行。
 - 按输入位置匹配。URI 包含查询串；请求头按每个值单独扫描，格式为 `名称: 值`。JSON 按解码后的键名和字符串值逐项扫描，上传文件内容单独应用上传规则。
 - POST、PUT、PATCH 直接上传 XLS、DOC、PPT、XLSX、DOCX、PPTX 或 PDF 时，请使用对应的标准媒体类型或 `application/octet-stream`。WAF 同时核对文档容器结构，不以扩展名决定检测方式。无法识别或类型不符时继续按普通请求正文检测。
-- 识别出的直传文件与 multipart 文件都按原始字节应用上传规则；URI、请求头、文件名及普通表单字段仍接受检测。单文件超过 `file_scan_max_size` 时，防护模式返回 413，监控模式仅记录；请求总大小和 Nginx 上限仍独立生效。
+- 识别出的直传文件与 multipart 文件都按原始字节应用上传规则；URI、请求头、文件名及普通表单字段仍接受检测。单文件超过 `file_scan_max_size` 时，防护模式返回 413，监控模式仅记录；正文大小和 Nginx 上限仍独立生效。
 
 #### 匹配流程
 1. `action="audit"` 只产生可疑访问候选，不增加攻击计数或 IP 分数，不中断其他规则检测。通用 HTTP 客户端、常规外部跳转参数、部分通用压缩包名、ViewState 字段和 XML 类文件扩展名按此处理。CC、行为检测和其他评分规则仍独立生效。
@@ -365,7 +364,9 @@ local normalized = decoder.unescape(input, max_decode_count)
 -- 缓存字典
 nova_waf        # 50MB - 主缓存(IP封禁、攻击计数等)
 nova_waf_keys   # 64KB - 独立挑战签名密钥
-nova_waf_count  # 10MB - 统计数据
+nova_waf_count   # 10MB - 实时计数
+nova_waf_history # 32MB - 日汇总、启动基线和近期样本
+nova_waf_publish # 16MB - 配置发布快照，发布期间须容纳新旧两份
 dict_locks      # 5MB  - 分布式锁
 sessions        # 1MB  - 会话管理
 ```
@@ -459,12 +460,10 @@ session:{id}        # 带类型的用户和CSRF单记录（管理后台）
 - 爬虫识别
 
 #### 数据存储
-- 实时数据: 共享内存
-- 历史数据: 按小时保存为JSON文件
-  ```
-  count/20241108/01.json
-  count/20241108/02.json
-  ```
+- 仪表盘读取共享内存中的实时计数、日汇总和最近 100 条检测样本，不读历史日志文件，不通过拒绝量或样本推算攻击量。行为是 CC 的子集，挑战总数和分项分别计数。
+- 冷启动时从 `log_path/count/YYYY-MM-DD/HH.json` 汇总最近 30 个自然日，当前小时原有记录仅作一次基线。关闭的桶落盘成功后才清理；退出时写入快照，不叠加到存活进程的实时数据。异常断电可能丢失尚未落盘的增量。`process` 从本次共享内存初始化开始，平滑重载不会清零。
+- `coverage` 标明样本范围、截断与归档读取异常；动态维度受配额限制，溢出量归入 `other`，不作为独立 IP。按日汇总每类保留最多 512 条明细，跨日合并最多 2048 条，访问排行显示前 20 项，攻击来源显示前 100 项。需要完整明细时使用外部日志系统。
+- 首次升级请一并部署两个新增共享字典、Lua 文件及后台资源。旧版小时键格式不同，应先备份、正常停机完成快照，再冷启动并核对小时和日累计。不要让两个实例同时写同一归档目录。运行回归：`python -B tools/test_runtime.py`（需 `lupa`）。
 
 ## 管理后台
 
@@ -503,11 +502,12 @@ session:{id}        # 带类型的用户和CSRF单记录（管理后台）
 - `PUT /api/rules/{file}` - 更新规则/开关规则
 
 #### 日志查询
-- `GET /api/logs?host=&date=&limit=&kind=all` - 在日志读取预算内先按类别过滤，再返回最新记录。`kind` 可选 `all`、`suspicious`、`business`、`audit`（全部审计）、`region`（区域访问控制）、`behavior`、`attack`（攻击与其他检测）
+- `GET /api/logs?host=&date=&limit=&kind=all` - 在日志读取预算内先按类别过滤，再返回最新记录。`kind` 可选 `all`、`suspicious`、`business`、`audit`（全部审计）、`capacity`（检查容量限制）、`region`（区域访问控制）、`behavior`、`attack`（攻击与其他检测）
 
 #### 文件操作
-- `GET /api/read-file?file=` - 读取文件
-- `POST /api/save-file` - 原子保存文件（IP名单热更新；`waf.conf`/规则需调用 `/api/reload-config` 验证并广播到各 worker）
+- `GET /api/read-file?file=` 和 `GET /api/rules/{file}` 返回 `content`、`revision`。
+- `POST /api/save-file` 提交 `{file, content, revision}`，整文件 `PUT /api/rules/{file}` 也需提交读取时的 `revision`。缺少版本返回 428；版本冲突返回 409，保留草稿并与磁盘最新版合并后再提交。
+- 名单发布失败可能返回 503 和 `saved=true`，表示已写盘、未发布。检查错误日志，使用返回的新 `revision` 重试保存。配置或规则保存后还需 `/api/reload-config`。
 
 ## 配置说明
 
@@ -559,7 +559,7 @@ exp_xxe = "on"            # XXE攻击检测
 
 
 # 请求限制
-body_max_size = 5242880   # 请求上限 5 MiB（须与 http.conf 的 client_max_body_size 一致）
+body_max_size = 5242880   # 正文上限 5 MiB（须与 http.conf 的 client_max_body_size 一致）
 scan_max_size = 5242880   # Lua 实际扫描上限，超限拒绝
 file_scan_max_size = 5242880 # 单文件专用扫描上限 5 MiB
 decode_max_count = 10     # 最大解码次数
@@ -679,6 +679,8 @@ statistics = "on"         # 统计功能
 lua_shared_dict nova_waf 50m;
 lua_shared_dict nova_waf_keys 64k;
 lua_shared_dict nova_waf_count 10m;
+lua_shared_dict nova_waf_history 32m;
+lua_shared_dict nova_waf_publish 16m;
 lua_shared_dict dict_locks 5m;
 lua_shared_dict sessions 1m;
 

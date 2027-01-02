@@ -92,7 +92,7 @@ const listFields = `
         <span>{{ invalid.length }} 行{{ file === 'whitehost' ? '域名' : 'IP / CIDR' }}格式有误，当前第 {{ invalid[issue] + 1 }} 行</span>
         <button type="button" class="btn" :disabled="locked" @click="locateError((issue + 1) % invalid.length)">{{ invalid.length > 1 ? '下一处错误' : '定位错误' }}</button>
     </div>
-    <p :id="file + '-hint'" class="muted">每行一个{{ file === 'whitehost' ? '域名' : ' IP 或 CIDR' }}，# 后为注释。保存后即时生效。</p>
+    <p :id="file + '-hint'" class="muted">每行一个{{ file === 'whitehost' ? '域名' : ' IP 或 CIDR' }}，# 后为注释。{{ file === 'whitehost' ? '仅保存历史记录。' : '发布后各进程在后续请求中更新。' }}</p>
     <p v-if="notice" class="muted" role="status">{{ notice }}</p>
     <div class="editor-row editor-between">
         <button type="button" class="btn" :disabled="locked || !modelValue" @click="clean">去重整理</button>
@@ -107,7 +107,7 @@ const ListEditor = {
         return { expanded: false, query: '', match: -1, invalid: [], issue: 0, notice: '' };
     },
     computed: {
-        title() { return { blackIp: 'IP 黑名单', whiteIp: 'IP 白名单', whitehost: '域名白名单' }[this.file]; },
+        title() { return { blackIp: 'IP 黑名单', whiteIp: 'IP 白名单', whitehost: '旧域名名单（仅兼容）' }[this.file]; },
         locked() { return this.state !== 'ready' || this.busy; },
         lines() { return this.modelValue.split(/\r\n?|\n/); },
         count() {
@@ -203,7 +203,7 @@ const ListEditor = {
                 <button type="button" class="btn editor-expand" :disabled="locked" aria-haspopup="dialog"
                     :aria-label="'放大编辑' + title" @click="resize(true)">放大编辑</button>
             </div>
-            <p class="muted">{{ file === 'blackIp' ? '用于拒绝指定来源的请求。' : '仅添加可信' + (file === 'whiteIp' ? '来源' : '域名') + '，命中后绕过防护。' }}</p>
+            <p class="muted">{{ file === 'blackIp' ? '用于拒绝指定来源的请求。' : file === 'whiteIp' ? '仅添加可信来源，命中后绕过防护。' : '仅兼容历史数据，域名命中不会豁免任何防护。' }}</p>
             ${editorLoadStatus}
             <div v-else-if="!expanded" class="editor-stack" @keydown.f3.prevent="find($event.shiftKey ? -1 : 1)">${listFields}</div>
             <div v-else class="editor-placeholder" aria-hidden="true"></div>
@@ -491,6 +491,7 @@ const ConfigEditor = {
                         <p v-else :class="geoStatus.ready ? 'muted' : 'error-panel'" role="status">
                             GeoIP {{ geoStatus.ready ? '可用' : '不可用，无法启用区域策略（' + geoStatus.error + '）' }} · 当前工作进程策略：{{ ({ off: '关闭', deny: '拒绝指定地区', allow: '仅允许指定地区' })[geoStatus.active_policy] }} · 版本 {{ geoStatus.version }}
                         </p>
+                        <p v-if="geoStatus?.database" class="muted">数据库构建日期（UTC）：{{ geoStatus.database.build_date || '未知' }} · {{ ({ stale:'已达 90 天，建议更新', recent:'90 天内构建', clock_skew:'请核对系统时间' })[geoStatus.database.update_status] || '无法判断新旧' }}</p>
                         <p class="muted">启用前检查数据库；启用后查询异常直接拒绝，不按“无归属地记录”放行。更换数据库须由运维重载 Nginx。</p>
                         <div class="config-grid">
                             <div v-for="field in fields.filter(item => item.key.startsWith('geo_'))" :key="field.key" class="config-item">

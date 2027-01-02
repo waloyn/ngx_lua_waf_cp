@@ -212,6 +212,10 @@ const app = createApp({
             fileStates: { blackIp: 'loading', whiteIp: 'loading', whitehost: 'loading', 'waf.conf': 'loading' },
             fileErrors: {},
             fileRequests: {},
+            fileRevisions: {},
+            statsCoverage: {},
+            otherCounts: {},
+            logDropped: 0,
 
             // Logs data
             logs: [],
@@ -293,10 +297,10 @@ const app = createApp({
             return {
                 '统计周期': this.statsPeriodLabel,
                 '实际阻断': `${this.formatNumber(this.dashboardStats.blockedRequests)} 次`,
-                '最近检测': s.last_attack_time || '—',
-                '首次漏洞检测': s.first_vuln_time || '—',
-                '首次来源': `${s.first_vuln_ip || '—'} · ${s.first_vuln_location || '—'}`,
-                '首次类型': s.first_vuln_type || '—',
+                '样本最近检测': s.last_attack_time || '—',
+                '样本最早漏洞检测': s.first_vuln_time || '—',
+                '样本最早来源': `${s.first_vuln_ip || '—'} · ${s.first_vuln_location || '—'}`,
+                '样本最早类型': s.first_vuln_type || '—',
                 '高频来源': `${s.top_vuln_ip || '—'} · ${s.top_vuln_location || '—'} · ${s.top_vuln_count || 0} 次 (${s.top_vuln_percent || '0%'})`,
                 '漏洞高峰': `${s.peak_vuln_hour || '—'} · 累计 ${s.peak_vuln_count || 0} 次`,
                 'CC 高峰': `${s.peak_cc_hour || '—'} · 累计 ${s.peak_cc_count || 0} 次`
@@ -611,7 +615,10 @@ const app = createApp({
                 const data = envelope?.data;
                 this.apiHealthy = response.status < 500 && envelope?.code === response.status && data != null;
                 if (!response.ok || envelope?.code !== 200 || data == null) {
-                    throw new Error(data?.message || (response.ok ? '服务响应格式错误' : `请求失败 (HTTP ${response.status})`));
+                    const error = new Error(data?.message || (response.ok ? '服务响应格式错误' : `请求失败 (HTTP ${response.status})`));
+                    error.status = response.status;
+                    error.savedRevision = data?.saved && data.revision;
+                    throw error;
                 }
                 if (data.success === false) throw new Error(data.message || '操作未执行，请刷新核对');
                 if (method !== 'GET' && url !== '/api/logout' && data.success !== true) {
@@ -650,6 +657,10 @@ const app = createApp({
         },
         getAttackDisposition(attack) {
             const raw = (attack.raw && typeof attack.raw === 'object') ? attack.raw : attack;
+            if (raw.audit_kind === 'capacity') {
+                return raw.status === 413 ? { label: '413 超限拒绝', cls: 'bg-amber-100 text-amber-800' }
+                    : { label: '超限监控', cls: 'bg-sky-100 text-sky-800' };
+            }
             if (this.isAuditLog(raw) || raw.action === 'audit') {
                 return { label: '审计留档', cls: 'bg-sky-100 text-sky-800' };
             }
@@ -811,6 +822,10 @@ const app = createApp({
                 const ccReq = Number(stats.cc_requests ?? stats.ccRequests ?? 0) || 0;
                 const typesList = toArray(stats.attack_types_list ?? stats.attackTypesList);
 
+                this.statsCoverage = stats.coverage || {};
+                this.otherCounts = stats.other || {};
+                this.logDropped = Number(stats.log_dropped_since_start) || 0;
+                this.dashboardStats.jsonLimitRequests = Number(stats.json_limit_requests) || 0;
                 this.dashboardStats.totalRequests = totalReq;
                 this.dashboardStats.suspiciousRequests = Number(stats.suspicious_requests) || 0;
                 this.dashboardStats.ruleHits = Number(stats.rule_hits) || 0;
@@ -839,7 +854,7 @@ const app = createApp({
                 this.dashboardStats.attackTypesCount = rawTypesCount != null ? (Number(rawTypesCount) || 0) : typesList.length;
 
                 const rawDomainCount = stats.domain_count ?? stats.domainCount;
-                this.dashboardStats.domainCount = Number(rawDomainCount) || 1;
+                this.dashboardStats.domainCount = Number(rawDomainCount) || 0;
 
                 this.dashboardStats.blockRate = stats.block_rate || stats.blockRate || (totalReq > 0 ? ((blockedReq / totalReq) * 100).toFixed(2) + '%' : '0%');
                 this.dashboardStats.reportTime = stats.report_time || stats.reportTime || new Date().toLocaleString('zh-CN');
@@ -1571,7 +1586,7 @@ const app = createApp({
                 this.pendingConfig = false;
                 sessionStorage.removeItem('waf_pending_config');
                 this.setPendingReload(false);
-                this.showToast('配置已重载并广播至各工作进程', 'success');
+                this.showToast(`已发布版本 ${result.publication?.published}，各进程将在后续请求中应用`, 'success');
                 await this.loadGeoStatus();
             } catch (error) {
                 this.showToast(`重载失败：${error.message}`, 'error');
@@ -1613,6 +1628,7 @@ const app = createApp({
                 if (typeof data.content !== 'string' || (file === 'waf.conf' && !data.content.trim())) {
                     throw new Error('文件内容格式错误');
                 }
+                this.fileRevisions[file] = data.revision;
                 if (file === 'waf.conf') {
                     this.configContent = this.savedConfigContent = data.content;
                 } else {
@@ -1641,7 +1657,7 @@ const app = createApp({
                 if (deleted && (deleted >= 10 || deleted * 2 >= before.size)) {
                     const accepted = await this.openConfirm({
                         title: after.size ? '确认批量删除名单项？' : '确认清空名单？',
-                        message: `本次将删除 ${deleted} 条，保存后共 ${after.size} 条。名单会立即更新。`,
+                        message: `本次将删除 ${deleted} 条，保存后共 ${after.size} 条。请核对变更后再发布。`,
                         confirmText: '确认保存', danger: true
                     });
                     if (!accepted || this.listContents[file] !== content) return;
@@ -1650,9 +1666,10 @@ const app = createApp({
             this.savingFile = file;
             try {
                 const result = await this.apiRequest('/api/save-file', {
-                    method: 'POST', body: JSON.stringify({ file, content })
+                    method: 'POST', body: JSON.stringify({ file, content, revision: this.fileRevisions[file] })
                 }, true);
                 if (!result) return;
+                this.fileRevisions[file] = result.revision;
                 if (config) {
                     this.savedConfigContent = content;
                     this.pendingConfig = true;
@@ -1661,10 +1678,25 @@ const app = createApp({
                     this.showToast('配置已保存，重载后生效', 'success');
                 } else {
                     this.savedListContents[file] = content;
-                    this.showToast('名单已保存并即时更新', 'success');
+                    this.showToast(file === 'whitehost' ? '已保存历史名单，不改变防护' : `名单已发布，当前进程已应用版本 ${result.publication?.applied}`, 'success');
                 }
             } catch (error) {
-                this.showToast(`保存失败：${error.message}`, 'error');
+                if (error.savedRevision) this.fileRevisions[file] = error.savedRevision;
+                if (error.status === 409) {
+                    // Keep the local draft and its old revision. Only an explicit refresh may discard it.
+                    const latest = await this.apiRequest(`/api/read-file?file=${file}`, {}, true).catch(() => null);
+                    if (latest && typeof latest.content === 'string') {
+                        const disk = latest.content.split(/\r?\n/);
+                        const draft = content.split(/\r?\n/);
+                        const diff = ['磁盘版本已变化。草稿已保留，请复制草稿后刷新并手动合并。', '− 磁盘 / + 草稿'];
+                        for (let i = 0; i < Math.max(disk.length, draft.length); i++) {
+                            if (disk[i] !== draft[i]) diff.push(`${i + 1} − ${disk[i] ?? ''}`, `${i + 1} + ${draft[i] ?? ''}`);
+                        }
+                        Object.assign(this.modal, { title: `保存冲突：${file}`, content: diff.join('\n'), type: 'rule', rawObject: null, show: true });
+                        return;
+                    }
+                }
+                this.showToast(error.savedRevision ? error.message : `保存失败：${error.message}`, 'error');
             } finally {
                 this.savingFile = '';
             }

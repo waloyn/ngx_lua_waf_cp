@@ -224,10 +224,14 @@ function _M.strip_multipart_files(body, content_type)
     return _M.multipart(body,content_type)
 end
 
+_M.JSON_LIMIT_ERROR = 'JSON complexity limit exceeded'
 function _M.json_values(body)
     local cjson=require 'cjson.safe'
     local root,err=cjson.decode(body)
-    if root==nil then return nil,err or 'invalid JSON' end
+    if root==nil then
+        if err and err:find('too many nested', 1, true) then return nil,_M.JSON_LIMIT_ERROR end
+        return nil,err or 'invalid JSON'
+    end
     local values,n={},0
     local function visit(v,depth)
         n=n+1
@@ -241,7 +245,7 @@ function _M.json_values(body)
         end
         return n<=2048
     end
-    if not visit(root,0) then return nil,'JSON complexity limit exceeded' end
+    if not visit(root,0) then return nil,_M.JSON_LIMIT_ERROR end
     return values
 end
 return _M

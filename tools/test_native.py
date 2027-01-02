@@ -76,6 +76,8 @@ http {{
     lua_shared_dict nova_waf 10m;
     lua_shared_dict nova_waf_keys 64k;
     lua_shared_dict nova_waf_count 2m;
+    lua_shared_dict nova_waf_history 32m;
+    lua_shared_dict nova_waf_publish 16m;
     lua_shared_dict dict_locks 1m;
     lua_shared_dict sessions 1m;
     init_by_lua_file {waf}/init.lua;
@@ -139,12 +141,14 @@ http {{
             check('real OpenSSL PBKDF2 authentication',status==200)
             csrf=json.loads(body)['data']['csrf_token'];cookie=head['Set-Cookie'].split(';')[0]
             auth={'Cookie':cookie,'X-CSRF-Token':csrf,'Content-Type':'application/json'}
-            check('authenticated GET',call(admin,'/api/read-file?file=waf.conf',headers={'Cookie':cookie})[0]==200)
+            status,body,_=call(admin,'/api/read-file?file=waf.conf',headers={'Cookie':cookie})
+            check('authenticated GET',status==200)
+            revision=json.loads(body)['data']['revision']
             check('write requires CSRF',call(admin,'/api/reload-config','POST',b'{}',{'Cookie':cookie})[0]==403)
             code,body,_=call(admin,'/api/reload-config','POST',b'{}',auth)
             check('configuration version broadcast',code==200 and json.loads(body)['data']['success'])
             updated=conf.replace('cc_limit = 10000','cc_limit = 9999')
-            code,body,_=call(admin,'/api/save-file','POST',json.dumps({'file':'waf.conf','content':updated}).encode(),auth)
+            code,body,_=call(admin,'/api/save-file','POST',json.dumps({'file':'waf.conf','content':updated,'revision':revision}).encode(),auth)
             check('atomic configuration save',code==200 and json.loads(body)['data']['success'])
             code,body,_=call(admin,'/api/reload-config','POST',b'{}',auth)
             check('updated configuration broadcast',code==200 and json.loads(body)['data']['success'])

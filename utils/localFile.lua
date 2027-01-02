@@ -53,14 +53,23 @@ function _M.writeFile(path, filename, value, mode)
     end
 
     local file_path = log_path .. "/" .. filename
+    if mode == 'wb' then
+        local ok, err = require('file_store').write(file_path, value, 16777216)
+        if not ok then ngx.log(ngx.ERR, 'WAF archive replacement failed: ', err) end
+        return ok, err
+    end
     local file, err = io.open(file_path, mode or "ab")
     if not file then
         ngx.log(ngx.ERR, "Failed to open file for writing: ", file_path, " - ", err)
         return false
     end
 
-    file:write(value)
-    file:close()
+    local written, writeErr = file:write(value)
+    local closed, closeErr = file:close()
+    if not written or not closed then
+        ngx.log(ngx.ERR, 'WAF log write failed: ', file_path, ': ', writeErr or closeErr)
+        return false, writeErr or closeErr
+    end
     return true
 end
 

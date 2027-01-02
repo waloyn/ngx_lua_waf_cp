@@ -134,7 +134,7 @@ ngx={INFO=1,WARN=2,ERR=3,HTTP_FORBIDDEN=403,HTTP_NOT_FOUND=404,
     req={get_headers=function()return headers end,get_method=function()return method end,
         read_body=function()body_reads=body_reads+1 end,get_body_data=function()return raw_body end,
         get_body_file=function()return nil end,get_uri_args=function()return query or {} end}}
-for _,name in ipairs({'nova_waf','nova_waf_count','dict_locks','nova_waf_keys','sessions'})do
+for _,name in ipairs({'nova_waf','nova_waf_count','nova_waf_history','nova_waf_publish','dict_locks','nova_waf_keys','sessions'})do
     ngx.shared[name]=dictionary(name)
 end
 package.preload['cjson.safe']=function()return {encode=py_encode,decode=py_decode}end
@@ -196,7 +196,8 @@ class RegionTests(unittest.TestCase):
         self.path = Path(self.temp.name)
         (self.path / 'conf.d').mkdir()
         (self.path / 'rules').mkdir()
-        (self.path / 'rules' / '.keep').touch()
+        (self.path / 'rules' / 'fixture.lua').write_text(
+            "return {position='uri',rules={{name='fixture',pattern='^/fixture-only$'}}}", encoding='utf-8')
         for name in ('whiteIp', 'blackIp', 'whitehost'):
             (self.path / 'conf.d' / name).touch()
         (self.path / 'conf.d/GeoLite2-Country.mmdb').write_bytes(b'isolated MMDB adapter fixture')
@@ -351,7 +352,8 @@ class RegionTests(unittest.TestCase):
         ngx.shared.sessions:set('session:'..ngx.var.cookie_session_id,'v1|admin|'..string.rep('b',64),3600)
         headers['x-csrf-token']=string.rep('b',64);method='POST'
         local function save(content,expected)
-            raw_body=py_encode({file='waf.conf',content=content})
+            local api=require'api'
+            raw_body=py_encode({file='waf.conf',content=content,revision=api.revision(api.readFile('waf.conf'))})
             local ok,err=pcall(router.handle)
             assert(not ok and err.exit==expected)
             return py_decode(page).data.message
@@ -466,7 +468,8 @@ class RegionTests(unittest.TestCase):
         assert(#api.getLogs('app.example',ngx.today(),10,'attack')==1)
         assert(#api.getLogs('app.example',ngx.today(),10,'audit')==1)
         local stats=api.getStats('day')
-        assert(stats.vuln_requests==0 and stats.cc_requests==1 and #stats.recent_attacks==1)
+        assert(stats.vuln_requests==0 and stats.cc_requests==0 and #stats.recent_attacks==0)
+        assert(stats.coverage.sampled and stats.coverage.sample_count==0)
         ''')
 
     def test_status_endpoint_requires_authentication(self):
@@ -488,7 +491,9 @@ class RegionTests(unittest.TestCase):
         if not REAL_DB:
             self.skipTest('使用 --real-db 检查实际 MMDB；需 Python maxminddb')
         import maxminddb
+        shutil.copyfile(ROOT / 'conf.d/GeoLite2-Country.mmdb', self.path / 'conf.d/GeoLite2-Country.mmdb')
         with maxminddb.open_database(str(ROOT / 'conf.d/GeoLite2-Country.mmdb')) as database:
+            self.lua.globals().EXPECTED_EPOCH = database.metadata().build_epoch
             def lookup(address):
                 record = database.get(address)
                 if record is None:
@@ -504,6 +509,7 @@ class RegionTests(unittest.TestCase):
             self.run_lua('''
             local db=require'resty.maxminddb';db.lookup=py_real_lookup
             local ip=require'ip';assert(ip.geoReady(true))
+            assert(require'api'.getGeoStatus().database.build_epoch==EXPECTED_EPOCH)
             for _,address in ipairs({'8.8.8.8','2001:4860:4860::8888'})do
                 ngx.ctx={};assert(ip.getGeoIP(address).country_code=='US')
                 configure('deny','US');assert(request(address)==403)

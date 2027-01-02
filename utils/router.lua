@@ -62,10 +62,14 @@ local function checkAuth()
     return true
 end
 
+local function listResponse(ok, message, status, changed)
+    response({success=ok, message=status and message or nil, changed=changed,
+        publication=require('publication').status()}, status)
+end
+
 -- 路由处理函数
 function _M.handle()
     if ensure_config_fresh then ensure_config_fresh() end
-    if ensure_lists_fresh then ensure_lists_fresh() end
     local uri = ngx.var.uri
     local method = ngx.req.get_method()
 
@@ -141,7 +145,7 @@ function _M.handle()
     -- 重载配置接口
     elseif uri == "/api/reload-config" and method == "POST" then
         local success, message = api.reloadConfig()
-        response({ success = success, message = message })
+        response({ success = success, message = message, publication = require('publication').status() })
 
     -- IP黑名单管理接口
     elseif uri == "/api/blacklist" then
@@ -154,16 +158,14 @@ function _M.handle()
                 response({ message = "Invalid request" }, 400)
                 return
             end
-            local success = api.addToBlackList(data.ip)
-            response({ success = success })
+            listResponse(api.addToBlackList(data.ip))
         elseif method == "DELETE" then
             local data = getRequestBody()
             if not data or not data.ip then
                 response({ message = "Invalid request" }, 400)
                 return
             end
-            local success = api.removeFromBlackList(data.ip)
-            response({ success = success })
+            listResponse(api.removeFromBlackList(data.ip))
         end
 
     -- IP白名单管理接口
@@ -177,16 +179,14 @@ function _M.handle()
                 response({ message = "Invalid request" }, 400)
                 return
             end
-            local success = api.addToWhiteList(data.ip)
-            response({ success = success })
+            listResponse(api.addToWhiteList(data.ip))
         elseif method == "DELETE" then
             local data = getRequestBody()
             if not data or not data.ip then
                 response({ message = "Invalid request" }, 400)
                 return
             end
-            local success = api.removeFromWhiteList(data.ip)
-            response({ success = success })
+            listResponse(api.removeFromWhiteList(data.ip))
         end
 
     -- 规则配置接口
@@ -200,7 +200,7 @@ function _M.handle()
         if method == "GET" then
             local content = api.getRuleContent(file)
             if content then
-                response({ content = content })
+                response({ content = content, revision = api.revision(content) })
             else
                 response({ message = "Rule file not found" }, 404)
             end
@@ -217,12 +217,12 @@ function _M.handle()
                 return
             end
             if data.content ~= nil then
-                local success = api.updateRule(file, data.content)
+                local success, message, status = api.updateRule(file, data.content, data.revision)
                 if not success then
-                    response({ message = "Invalid rule syntax or update failed", success = false }, 400)
+                    response({ message = status and message or "Invalid rule syntax or update failed", success = false }, status or 400)
                     return
                 end
-                response({ success = true })
+                response({ success = true, revision = api.revision(data.content) })
                 return
             end
             response({ message = "Invalid request" }, 400)
@@ -252,7 +252,7 @@ function _M.handle()
             end
             local content = api.readFile(fileName)
             if content then
-                response({ content = content })
+                response({ content = content, revision = api.revision(content) })
             else
                 response({ message = "File not found or access denied: " .. tostring(fileName) }, 404)
             end
@@ -266,12 +266,13 @@ function _M.handle()
                 response({ message = "Missing file or content parameter" }, 400)
                 return
             end
-            local success, message, status = api.saveFile(data.file, data.content)
-            if success then
-                response({ message = "File saved successfully", success = true })
-            else
-                response({ message = status and message or '文件写入失败，请检查权限、存储空间或文件占用', success = false }, status or 500)
-            end
+            local success, message, status = api.saveFile(data.file, data.content, data.revision)
+            local saved = success or status == 503
+            response({ success = success, saved = saved or false,
+                revision = saved and api.revision(data.content) or nil,
+                publication = require('publication').status(),
+                message = success and '保存成功' or (status and message or '文件写入失败，请检查权限、存储空间或文件占用')
+            }, success and 200 or status or 500)
         end
 
     -- 404错误

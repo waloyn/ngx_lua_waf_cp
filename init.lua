@@ -17,9 +17,6 @@ WHITE_HOST_SET = {}
 BLACK_IP_SET = {}
 LOGGERS = {}
 DEBUG = false
--- 名单热更新：跨 worker 变更信号所用的共享字典版本号键
-WAF_LISTS_VERSION_KEY = "__waf_lists_version"
-
 local function buildSet(list, set)
     for k in pairs(set) do set[k] = nil end
     if list then
@@ -124,7 +121,7 @@ function load_config()
         local ready, reason = require('ip').geoReady(true)
         if not ready then error('GeoIP preflight failed: ' .. tostring(reason)) end
     end
-    policy.version = ngx.shared.nova_waf:get('__waf_config_version') or 0
+    policy.version = 0
     config._geo_policy = policy
     WAF_CONFIG = config
 end
@@ -215,15 +212,19 @@ local function iterate_directory(directory)
     else
         cmd = 'ls -1 "' .. directory .. '"'
     end
-    local iter = io.popen(cmd)
-    if iter then
+    -- LuaJIT 的 pclose 在一些平台不报告子进程的非零退出码。
+    local iter = assert(io.popen(cmd .. ' && echo __WAF_LIST_OK__'), 'Cannot list rules')
+    local complete = false
+    do
         for file in iter:lines() do
             file = file:gsub("[\r\n]+", "")
-            if file ~= "" and file ~= "." and file ~= ".." then
+            if file == '__WAF_LIST_OK__' then complete = true
+            elseif file ~= "" and file ~= "." and file ~= ".." then
                 table.insert(files, file)
             end
         end
-        iter:close()
+        local closed = iter:close()
+        assert(complete and (closed == true or closed == 0), 'Incomplete rule directory listing')
     end
     local idx = 0
     return function()
@@ -259,138 +260,43 @@ function load_hosts()
     buildSet(WHITE_HOST, WHITE_HOST_SET)
 end
 
--- ============ 名单热更新（IP 黑白名单 / Host 白名单改动后立即生效） ============
--- 每个 worker 拥有独立的 Lua VM，管理员在某个 worker 内改写名单文件后，其余 worker 的内存副本不会自动同步。
--- 这里借助 nova_waf 共享字典维护一个单调递增的版本号：写入方 incr 广播变更，各 worker 在请求热路径比对版本号，
--- 发现变化才重新读取磁盘（O(1) 共享字典读取，零文件 IO 常态开销）。
-local LISTS_VERSION = nil  -- 当前 worker 已应用的名单版本号
-
--- 广播名单变更（由 api.lua 在保存名单后调用），返回是否成功
-function notify_lists_changed()
-    local dict = ngx and ngx.shared and ngx.shared["nova_waf"]
-    if not dict then
-        return false
-    end
-    local ver, err = dict:incr(WAF_LISTS_VERSION_KEY, 1, 0)
-    if not ver then
-        ngx.log(ngx.ERR, "failed to bump lists version: ", err)
-        return false
-    end
-    return true
-end
-
--- 请求热路径调用：仅当共享版本号变化时才重载名单，实现跨 worker 立即生效
-function ensure_lists_fresh()
-    local dict = ngx and ngx.shared and ngx.shared["nova_waf"]
-    if not dict then
-        return
-    end
-    local ver = dict:get(WAF_LISTS_VERSION_KEY)
-    if ver == nil or ver == LISTS_VERSION then
-        return
-    end
-    -- 重载失败时不推进版本号，下次请求自动重试，避免瞬时 IO 异常清空名单导致防护失效
-    local previous = { WHITE_IPS, BLACK_IPS, WHITE_CIDRS, BLACK_CIDRS, WHITE_IP_SET, BLACK_IP_SET, WHITE_HOST, WHITE_HOST_SET }
-    local ok, err = pcall(function()
-        load_ips()
-        load_hosts()
-    end)
-    if ok then
-        LISTS_VERSION = ver
-        ngx.log(ngx.INFO, "WAF lists hot-reloaded, version: ", tostring(ver))
-    else
-        WHITE_IPS, BLACK_IPS, WHITE_CIDRS, BLACK_CIDRS, WHITE_IP_SET, BLACK_IP_SET, WHITE_HOST, WHITE_HOST_SET = unpack(previous)
-        ngx.log(ngx.ERR, "failed to hot-reload WAF lists: ", tostring(err))
-    end
-end
-
--- 加载规则
--- 合法 position 集合（支持 uri/body/cookie/user-agent/headers）
-local VALID_POSITIONS = { uri = true, body = true, cookie = true, ["user-agent"] = true, headers = true }
-
+-- 规则文件是声明式数据；rule_loader 已校验位置、权重和正则表达式。
 function load_rules()
-    local RULE_FILES = {}
-    if WAF_CONFIG["mode"] == "off" then
-        _G.RULE_FILES = RULE_FILES
-        return
-    end
-
-    -- 加载期 pattern 编译校验开关（init 上下文不支持 ngx.re 时降级为一次告警）
-    local can_validate = true
-    local rules_directory = CURRENT_PATH .. "rules/"
-
-    for file in iterate_directory(rules_directory) do
-        if file:match("%.lua$") then
-            local key = file:match("^([%w_]+)%..*$")  -- 例如 "sqli"
-            if key then
-                local config_key = "exp_" .. key  -- 例如 "exp_backup"
-                if WAF_CONFIG[config_key] == "off" then
-                    -- 跳过处理此文件
-                else
-                    local file_path = rules_directory .. file
-                    ngx.log(ngx.INFO, "WAF initialized with rule: ", file_path)
-                    local raw, load_err = require('rule_loader').read(file_path)
-                    local ok = raw ~= nil
-                    if ok and type(raw) == "table" then
-                        -- 切分 positions 并做白名单校验（未知 position 会被规则静默失效，必须告警）
-                        local positions = {}
-                        for part in string.gmatch(raw.position or "", '([^,]+)') do
-                            part = part:match("^%s*(.-)%s*$"):lower()
-                            if VALID_POSITIONS[part] then
-                                table.insert(positions, part)
-                            else
-                                ngx.log(ngx.WARN, "rule ", key, ": unknown position '", part,
-                                    "' (valid: uri/body/cookie/user-agent/headers)")
-                            end
-                        end
-
-                        -- 派生独立的预处理 rules 列表，不写回 require 表（保持规则文件作为只读 DSL）
-                        local preprocessed = {}
-                        if raw.rules then
-                            for _, item in ipairs(raw.rules) do
-                                if item.pattern then
-                                    local p = item.pattern:match("^%s*(.-)%s*$")
-                                    -- 加载期编译校验：pattern 编译失败时 ngx.re.match 只返回 nil（被匹配逻辑视为未命中），
-                                    -- 规则会静默失效（如 Lua 长字符串截断），必须在加载期显式告警。
-                                    if can_validate then
-                                        local pok, _, _, rerr = pcall(ngx.re.find, "validate", p, "isjo")
-                                        if not pok then
-                                            can_validate = false
-                                            ngx.log(ngx.WARN, "[waf] pattern validation unavailable in this context: ", tostring(rerr))
-                                        elseif rerr then
-                                            ngx.log(ngx.ERR, "[waf] rule ", key, " pattern compile failed (",
-                                                tostring(item.name), "): ", tostring(rerr))
-                                        end
-                                    end
-                                    table.insert(preprocessed, {
-                                        pattern    = p,
-                                        name       = item.name,
-                                        confidence = item.confidence,
-                                        action     = item.action or 'score',
-                                    })
-                                end
-                            end
-                        end
-
-                        RULE_FILES[key] = {
-                            name      = raw.name or key,
-                            desc      = raw.desc or "",
-                            level     = raw.level or "medium",
-                            positions = positions,
-                            rules     = preprocessed,
-                        }
-                    else
-                        error('Failed to load rule ' .. key .. ': ' .. tostring(load_err))
-                    end
+    local rules = {}
+    if WAF_CONFIG.mode == 'off' then RULE_FILES = rules; return end
+    local dir = CURRENT_PATH .. 'rules/'
+    local files, disabled = 0, false
+    for file in iterate_directory(dir) do
+        if file:match('%.lua$') then
+            local key = assert(file:match('^([%w_]+)%.lua$'), 'Invalid rule filename')
+            files = files + 1
+            if WAF_CONFIG['exp_'..key] ~= 'off' then
+                local raw, err = require('rule_loader').read(dir .. file)
+                if not raw then error('Failed to load rule '..key..': '..tostring(err)) end
+                assert(#raw.rules > 0, 'Empty enabled rule: '..key)
+                local positions = {}
+                for part in raw.position:gmatch('[^,]+') do
+                    positions[#positions+1] = part:match('^%s*(.-)%s*$'):lower()
                 end
+                for _,item in ipairs(raw.rules) do item.action = item.action or 'score' end
+                rules[key] = {name=raw.name or key, desc=raw.desc or '', level=raw.level or 'medium',
+                    positions=positions, rules=raw.rules}
             end
         end
     end
-    _G.RULE_FILES = RULE_FILES
+    for field,value in pairs(WAF_CONFIG) do
+        local key = field:match('^exp_([%w_]+)$')
+        if key then
+            if value == 'off' then disabled = true
+            else assert(rules[key], 'Missing enabled rule: '..key) end
+        end
+    end
+    for key in pairs(RULE_FILES) do
+        assert(rules[key] or WAF_CONFIG['exp_'..key]=='off', 'Missing previously active rule: '..key)
+    end
+    assert(files > 0 or disabled, 'No rule files found')
+    RULE_FILES = rules
 end
-
-local CONFIG_VERSION_KEY = '__waf_config_version'
-local CONFIG_VERSION = nil
 
 function snapshot_waf_state()
     return { WAF_CONFIG, RULE_FILES, WHITE_IPS, BLACK_IPS, WHITE_CIDRS, BLACK_CIDRS,
@@ -411,24 +317,6 @@ function reload_waf_transaction()
     return ok, err
 end
 
-function notify_config_changed()
-    local version, err = ngx.shared.nova_waf:incr(CONFIG_VERSION_KEY, 1, 0)
-    if not version then return false, err end
-    CONFIG_VERSION = version
-    WAF_CONFIG._geo_policy.version = version
-    return true
-end
-
-function ensure_config_fresh()
-    local version = ngx.shared.nova_waf:get(CONFIG_VERSION_KEY)
-    if version == nil or version == CONFIG_VERSION then return end
-    local ok, err = reload_waf_transaction()
-    if ok then
-        CONFIG_VERSION = version
-        WAF_CONFIG._geo_policy.version = version
-    else ngx.log(ngx.ERR, 'configuration reload failed, old state retained: ', err) end
-end
-
 function load_debug()
     DEBUG = (WAF_CONFIG["debug"] == "on")
 
@@ -439,19 +327,6 @@ function load_debug()
     end
 end
 
-ngx.log(ngx.INFO, "WAF init...... ")
-
--- Non-security visual noise only; authentication uses security.random().
-
-ngx.log(ngx.INFO, "WAF loading config......")
--- 执行初始化函数
-load_config()
-ngx.log(ngx.INFO, "WAF loading ips......")
-load_ips()
-ngx.log(ngx.INFO, "WAF loading hosts......")
-load_hosts()
-ngx.log(ngx.INFO, "WAF loading rules......")
-load_rules()
-ngx.log(ngx.INFO, "WAF init finished.")
-load_debug()
-
+require('publication').init()
+require('stat_history').init()
+ngx.log(ngx.INFO, 'WAF init finished.')

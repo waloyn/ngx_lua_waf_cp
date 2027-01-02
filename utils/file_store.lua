@@ -5,13 +5,16 @@ function _M.withLock(path, fn)
     local dict = ngx.shared.dict_locks
     local key = 'file:' .. path
     if not dict or not dict:add(key, true, 30) then return false, 'file busy' end
-    local ok, a, b = pcall(fn)
+    local ok, a, b, c, d = pcall(fn)
     dict:delete(key)
     if not ok then ngx.log(ngx.ERR, 'file transaction failed: ', a);return false, tostring(a) end
-    return a, b
+    return a, b, c, d
 end
-function _M.write(path, content)
-    if type(content) ~= 'string' or #content > 1048576 then return false, 'invalid file size' end
+function _M.withPublishLock(fn)
+    return _M.withLock(CURRENT_PATH .. 'reload', fn)
+end
+function _M.write(path, content, maxSize)
+    if type(content) ~= 'string' or #content > (maxSize or 1048576) then return false, 'invalid file size' end
     local suffix, err = security.randomHex(16)
     if not suffix then return false, err end
     local temp = path .. '.tmp.' .. suffix

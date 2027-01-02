@@ -101,9 +101,10 @@ function dict_new()
  d.safe_set=d.set;d.safe_add=d.add
  return d
 end
+function hourly() return 'hourly_'..require('stat_history').bucket()..':' end
 function reset()
  clock=1000;headers={};method='GET';body='';post={};encoded=nil;page=nil
- ngx.shared={nova_waf=dict_new(),nova_waf_keys=dict_new(),nova_waf_count=dict_new(),dict_locks=dict_new(),sessions=dict_new()}
+ ngx.shared={nova_waf=dict_new(),nova_waf_keys=dict_new(),nova_waf_count=dict_new(),nova_waf_publish=dict_new(),nova_waf_history=dict_new(),dict_locks=dict_new(),sessions=dict_new()}
  ngx.var={remote_addr='203.0.113.9',request_uri='/',uri='/',host='app.example',server_name='app.example',scheme='http',request_id='test',server_protocol='HTTP/1.1'}
  WAF_CONFIG={statistics='off',mode='protection',cc_defence='on',cc_limit=100,cc_seconds=30,cc_challenge='off',behavior_defence='off',trust_proxy='off',possibly_count=1}
  CURRENT_PATH=ROOT;WHITE_IP_SET={};BLACK_IP_SET={};WHITE_HOST_SET={};WHITE_CIDRS={};BLACK_CIDRS={};RULE_FILES={}
@@ -118,7 +119,7 @@ ngx={req={get_headers=function()return headers end,get_method=function()return m
  timer={at=function()return true end},today=function()return '2026-12-15' end,localtime=function()return '2026-12-15 12:00:00' end,HTTP_FORBIDDEN=403,HTTP_NOT_FOUND=404}
 ngx.unescape_uri=function(s)return py_decode(s)end
 ngx.re.find=function(s,p,o)local m,e=ngx.re.match(s,p,o);if m then return 1,1 end;return nil,nil,e end
-package.preload['cjson.safe']=function()return {null=NULL,encode=function(v)encoded=v;return py_encode(v) end,decode=function(s)return py_json(s)end}end
+package.preload['cjson.safe']=function()return {null=NULL,encode=function(v)if not v.seq then encoded=v end;return py_encode(v) end,decode=function(s)return py_json(s)end}end
 package.preload['resty.openssl.kdf']=function()return {PBKDF2=1,derive=function(o)return py_kdf(o)end}end
 package.preload['resty.random']=function()return {bytes=function(n,strong) assert(type(n)=='number');return py_random(n) end}end
 reset()
@@ -417,7 +418,7 @@ assert(not loader.parse('return {position="uri",rules={{pattern="   ",name="empt
 ''')
 test('P1 rule loader rejects executable code, loops, bytecode',"local r=require'rule_loader';assert(r.parse('if os then REVIEW_MARKER=true end return {rules={}}')==nil);assert(r.parse('while true do end')==nil);assert(r.parse(string.dump(function()return {} end))==nil);assert(REVIEW_MARKER==nil)")
 test('P1 rule loader rejects invalid schema and regex',"local r=require'rule_loader';assert(r.parse('return {position=\"bad\",rules={}}')==nil);assert(r.parse('return {position=\"uri\",rules={{pattern=\"[\",name=\"bad\"}}}')==nil)")
-test('P1 logger cache has bounded host cardinality',"package.loaded.logger=nil;WAF_CONFIG.log_max_hosts=4;local l=require'logger';local unique={};for i=1,1000 do unique[l:new('host'..i)]=true end;local n=0;for _ in pairs(unique)do n=n+1 end;assert(n<=5);local instance=l:new('x');assert(next(instance.buffer_data)==nil);assert(instance:log(string.rep('x',65537))==false)")
+test('P1 logger cache has bounded host cardinality',"package.loaded.logger=nil;WAF_CONFIG.log_max_hosts=4;local l=require'logger';local unique={};for i=1,1000 do unique[l:new('host'..i)]=true end;local n=0;for _ in pairs(unique)do n=n+1 end;assert(n<=5);local instance=l:new('x');assert(next(instance.batches)==nil);assert(instance:log(string.rep('x',65537))==false)")
 test('P1 logs redact credentials but keep bodies for review',"headers={cookie='session-secret',authorization='Bearer secret',['x-api-key']='secret',accept='text/html'};ngx.var.args='q=1&token=abc';body='username=bob&password=secret';local w=require'waf':new();w:recordRequest('XSS','');assert(encoded.request_data=='username=bob&password=***(6B)' and encoded.query_string=='q=1&token=***(3B)' and encoded.headers.cookie==nil and encoded.headers.authorization==nil and encoded.headers['x-api-key']==nil)")
 test('P1 JSON body is redacted and bounded in logs',r'''body='{"user":"bob","password":"s3cr3t","nested":{"access_token":"abcdef"}}';local w=require'waf':new();w:recordRequest('XSS','');assert(encoded.request_data:find('bob',1,true) and encoded.request_data:find('s3cr3t',1,true)==nil and encoded.request_data:find('abcdef',1,true)==nil and encoded.request_data:find('password',1,true))''')
 test('P1 JSON audit body respects log_body_limit',r'''WAF_CONFIG.log_body_limit=20;body='{"user":"'..string.rep('a',100)..'","password":"secret"}';local w=require'waf':new();w:recordRequest('XSS','');assert(#encoded.request_data<100 and encoded.request_data:find('secret',1,true)==nil)''')
@@ -476,7 +477,7 @@ clock=1009;assert(not request('GET') and not request('POST'))
 ngx.var.remote_addr='203.0.113.10';assert(request('GET')=='suspicious')
 ngx.var.remote_addr='203.0.113.9';clock=1010;assert(request('GET')=='suspicious')
 assert(ngx.shared.nova_waf_count:get('count_suspicious_requests')==4)
-assert(ngx.shared.nova_waf_count:get('hourly_suspicious_requests')==4)
+assert(ngx.shared.nova_waf_count:get(hourly()..'suspicious_requests')==4)
 ''')
 test('P1 throttled monitor security events never become audits',r'''
 local W=require'waf'
@@ -501,8 +502,8 @@ for i=1,204800 do c:addReqCount('203.0.113.9') end
 assert(counts:get('__dyn_count_ip_')==1)
 assert(counts:get('count_reqCount')==204800)
 assert(counts:get('count_ip_203.0.113.9')==204800)
-assert(counts:get('hourly_ip_203.0.113.9')==204800)
-assert(not counts:get('count_ip_overflow') and not counts:get('hourly_ip_overflow'))
+assert(counts:get(hourly()..'ip_203.0.113.9')==204800)
+assert(not counts:get('count_ip_overflow') and not counts:get(hourly()..'ip_overflow'))
 ''')
 test('P2 各动态统计维度按实际存储前缀识别已有键',r'''
 WAF_CONFIG.statistics='on';WAF_CONFIG.max_dynamic_keys=16
@@ -522,9 +523,9 @@ for _,item in ipairs({
     local prefix,value,total=unpack(item)
     assert(counts:get('__dyn_count_'..prefix)==1,prefix)
     assert(counts:get('count_'..prefix..value)==total,prefix)
-    assert(counts:get('hourly_'..prefix..value)==total,prefix)
+    assert(counts:get(hourly()..prefix..value)==total,prefix)
     assert(not counts:get('count_'..prefix..'overflow'),prefix)
-    assert(not counts:get('hourly_'..prefix..'overflow'),prefix)
+    assert(not counts:get(hourly()..prefix..'overflow'),prefix)
 end
 ''')
 test('P2 动态键配额满后仅新 IP 进入 overflow，已有 IP 继续计数',r'''
@@ -535,13 +536,13 @@ for i=1,16 do c:addReqCount('203.0.113.'..i) end
 assert(counts:get('__dyn_count_ip_')==16 and not counts:get('count_ip_overflow'))
 c:addReqCount('203.0.113.17')
 assert(not counts:get('count_ip_203.0.113.17'))
-assert(counts:get('count_ip_overflow')==1 and counts:get('hourly_ip_overflow')==1)
+assert(counts:get('count_ip_overflow')==1 and counts:get(hourly()..'ip_overflow')==1)
 -- 小时键清理后仍应通过总计键识别已记录的 IP，不重复占用配额。
-counts:delete('hourly_ip_203.0.113.1')
+counts:delete(hourly()..'ip_203.0.113.1')
 require'count':new():addReqCount('203.0.113.1')
-assert(counts:get('count_ip_203.0.113.1')==2 and counts:get('hourly_ip_203.0.113.1')==1)
+assert(counts:get('count_ip_203.0.113.1')==2 and counts:get(hourly()..'ip_203.0.113.1')==1)
 assert(counts:get('__dyn_count_ip_')==16)
-assert(counts:get('count_ip_overflow')==1 and counts:get('hourly_ip_overflow')==1)
+assert(counts:get('count_ip_overflow')==1 and counts:get(hourly()..'ip_overflow')==1)
 ''')
 test('P2 classification ignores URI and distinguishes NoSQL',"local c=require'count';local _,key,_,cc=c.classifyAttack('XSS - Script Tag Injection','/account');assert(key=='xss' and not cc);_,key=c.classifyAttack('NoSQL Injection','/');assert(key=='nosql')")
 test('P2 active session is refreshed before response exit',"WAF_CONFIG.admin_password_hash=TEST_HASH;local a=require'auth';local id=a.authenticate('admin','a-secure-test-password');ngx.var.cookie_session_id=id;clock=4500;ngx.var.uri='/api/read-file';query={file='waf.conf'};pcall(require'router'.handle);assert(encoded.code==200);clock=5000;assert(a.validateSession())")
@@ -715,7 +716,7 @@ assert(not counts:get('count_suspicious_requests') and not counts:get('count_req
 WAF_CONFIG.mode='protection'
 assert(request(uri,nil,nil,h)==403 and encoded.action=='block')
 assert(counts:get('count_attack_vuln_total')==2 and counts:get('count_reqDenyCount')==1)
-assert(counts:get('hourly_rule_hits')==4)
+assert(counts:get(hourly()..'rule_hits')==4)
 local oldFiles=require'localFile'.getFiles
 require'localFile'.getFiles=function() return {} end
 local stats=require'api'.getStats('hour')
@@ -729,10 +730,10 @@ assert(request(uri)==200 and encoded.action=='allow' and encoded.rule_match.conf
 assert(request(uri)==403 and encoded.action=='block' and encoded.rule_hits==1)
 assert(not counts:get('count_suspicious_requests') and counts:get('count_rule_hits')==2)
 ''')
-test('P2 failed list reload retains old state',"BLACK_IP_SET['203.0.113.9']=true;CURRENT_PATH='/tmp/nonexistent-waf-directory/';ngx.shared.nova_waf:set(WAF_LISTS_VERSION_KEY,1);ensure_lists_fresh();assert(BLACK_IP_SET['203.0.113.9'])")
+test('P2 failed list reload retains old state',"BLACK_IP_SET['203.0.113.9']=true;CURRENT_PATH='/tmp/nonexistent-waf-directory/';assert(not notify_lists_changed());assert(BLACK_IP_SET['203.0.113.9'])")
 test('P2 failed configuration transaction rolls back',"local before=WAF_CONFIG;CURRENT_PATH='/tmp/nonexistent-waf-directory/';local ok=reload_waf_transaction();assert(not ok and WAF_CONFIG==before)")
-test('P2 config reload broadcasts without executing a shell',"local original=os.execute;os.execute=function()error('shell must not run')end;local ok,err=require'api'.reloadConfig();os.execute=original;assert(ok,err);assert(ngx.shared.nova_waf:get('__waf_config_version'))")
-test('P2 exit archive snapshots without deleting hourly keys and retains keys on write failure',"local lf=require'localFile';local oldw=lf.writeFile;local saved={};lf.writeFile=function(path,fn,val)saved[#saved+1]=val;return true end;local c=require'count':new();WAF_CONFIG.statistics='on';local t=os.date('*t',ngx.time());c.cache:cacheSet(c.LAST_DAY,ngx.today());c.cache:cacheSet(c.LAST_DAY_HOUR,t.hour);c:Incr('reqCount');c:Incr('reqCount');c:onExitNginx();assert(#saved==1 and saved[1]:find('count_reqCount',1,true) and c.cache:cacheGet('hourly_reqCount')~=nil);local n=#saved;c:onExitNginx();assert(#saved==n+1 and saved[#saved]:find('count_reqCount',1,true));lf.writeFile=function()return false end;assert(c:save2Disk(ngx.today(),t.hour,true)==false and c.cache:cacheGet('hourly_reqCount')~=nil);lf.writeFile=oldw")
+test('P2 config reload broadcasts without executing a shell',"local original=os.execute;os.execute=function()error('shell must not run')end;local ok,err=require'api'.reloadConfig();os.execute=original;assert(ok,err);assert(ngx.shared.nova_waf_publish:get('__waf_config_version'))")
+test('P2 exit archive snapshots without deleting hourly keys and retains keys on write failure',"local lf=require'localFile';local oldw=lf.writeFile;local saved={};lf.writeFile=function(path,fn,val)saved[#saved+1]=val;return true end;local c=require'count':new();WAF_CONFIG.statistics='on';local t=os.date('*t',ngx.time());c:Incr('reqCount');c:Incr('reqCount');c:onExitNginx();assert(#saved==1 and saved[1]:find('count_reqCount',1,true) and c.cache:cacheGet(hourly()..'reqCount')~=nil);local n=#saved;c:onExitNginx();assert(#saved==n+1 and saved[#saved]:find('count_reqCount',1,true));lf.writeFile=function()return false end;assert(c:onExitNginx()==false and c.cache:cacheGet(hourly()..'reqCount')~=nil);lf.writeFile=oldw")
 test('P2 config validation rejects unsafe values and saves are prevalidated',"assert(not validate_config_content('mode = \"bad\"'));assert(not validate_config_content('mode = \"protection\"\\nblock_time = -1'));assert(not validate_config_content('mode = \"protection\"\\ncc_block_count = -1'));assert(not validate_config_content('mode = \"protection\"\\nattack_log_interval = -1'));assert(validate_config_content('mode = \"protection\"\\nblock_time = 60\\ncc_block_count = 5\\nattack_log_interval = 60\\n'))")
 with tempfile.TemporaryDirectory(prefix='waf-test-') as folder:
     L.globals().TEMP = folder.encode()+b'/'

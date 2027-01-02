@@ -38,8 +38,7 @@ end
 
 -- 异步写日志，避免在 access 热路径同步 IO
 local function asyncLog(host, logStr)
-    local ok, err = ngx.timer.at(0, function(premature, h, s)
-        if premature then return end
+    local ok, err = ngx.timer.at(0, function(premature, h, s, day)
         -- 在 timer 上下文内重新 require，避免依赖跨上下文的 upvalue（reload/worker 边界下可能为 nil）
         local ok_req, logger_mod = pcall(require, "logger")
         if not ok_req or not logger_mod then
@@ -47,10 +46,11 @@ local function asyncLog(host, logStr)
             return
         end
         local hostLogger = logger_mod:new(h)
-        hostLogger:log(s .. '\n')
-    end, host, logStr)
+        hostLogger:log(s .. '\n', day)
+        if premature then logger_mod.flushAll() end
+    end, host, logStr, ngx.today())
     if not ok then
-        ngx.log(ngx.ERR, "failed to create log timer: ", err)
+        require('logger').dropped(1, err)
     end
 end
 
@@ -234,6 +234,8 @@ Waf.__index = Waf
 
 -- Constructor
 function Waf:new()
+    -- Apply a single published image before reading any request-specific thresholds.
+    if ensure_config_fresh then ensure_config_fresh() end
     local ipAddr = ip.getClientIP()
     local ipKey = ip.normalizeIP(ipAddr) or ipAddr
     -- 0 表示不限制 header 数量，避免攻击者发 >100 个 header 时形成 WAF 盲区
@@ -375,7 +377,8 @@ function Waf:retStatus(status, msg)
     content = safeReplace(content, "{REQUEST_TIME}", ngx.localtime())
     content = safeReplace(content, "{IP}", self.ip)
     content = safeReplace(content, "{STATUS}", tostring(status))
-    content = safeReplace(content, "{STATUS_TEXT}", status == 429 and "请求过于频繁" or "访问被拒绝")
+    local statusText = status == 413 and '请求内容超出处理上限' or status == 429 and '请求过于频繁' or '访问被拒绝'
+    content = safeReplace(content, "{STATUS_TEXT}", statusText)
     if WAF_CONFIG["debug"] == "on" then
         ngx.say(htmlEscape(msg))
     else
@@ -399,7 +402,9 @@ local function isSensitiveHeaderName(name)
 end
 
 -- 在保持 JSON 合法的前提下压缩记录，确保审计记录不会因超过 logger 单条上限而被整条丢弃
-local function encodeLogBounded(t, limit)
+local function encodeLogBounded(t)
+    -- 日志限制按完整 JSONL 行计，包括末尾换行。
+    local limit = math.max(1024, math.min(65536, tonumber(WAF_CONFIG.log_message_limit) or 8192)) - 1
     local encoded = cjson.encode(t)
     if encoded and #encoded <= limit then return encoded end
     local function shrink(field)
@@ -427,6 +432,16 @@ local function encodeLogBounded(t, limit)
         t.headers = {}
         encoded = cjson.encode(t)
     end
+    if not encoded or #encoded > limit then
+        local minimal = {request_time=t.request_time, ip=t.ip, action=t.action, status=t.status,
+            event_kind=t.event_kind, audit_only=t.audit_only, audit_kind=t.audit_kind,
+            attack_type=t.attack_type, request_id=t.request_id, truncated=true}
+        encoded = cjson.encode(minimal)
+        if not encoded or #encoded > limit then
+            minimal.attack_type, minimal.request_id = 'Truncated event', nil
+            encoded = cjson.encode(minimal)
+        end
+    end
     return encoded
 end
 
@@ -453,7 +468,7 @@ function Waf:checkRegion()
                 status = location.status, policy = policy.mode, reason = reason,
                 version = policy.version or 0 },
         }
-        local encoded = cjson.encode(event)
+        local encoded = encodeLogBounded(event)
         if encoded then asyncLog(self.host, encoded)
         else ngx.log(ngx.ERR, 'failed to encode region event') end
     end
@@ -482,6 +497,7 @@ function Waf:recordRequest(rule, body, audit_kind, audit_reason)
         audit_kind = audit_kind,
         audit_reason = audit_reason,
         action = audit and 'audit' or self._rule_action,
+        status = audit_kind == 'capacity' and self._rule_action == 'reject' and 413 or nil,
         rule_match = self._primary_rule or self._observed_rule,
         rule_hits = self._rule_hits,
         other_rules = self._other_rules,
@@ -490,7 +506,9 @@ function Waf:recordRequest(rule, body, audit_kind, audit_reason)
     if audit_kind ~= 'business' then
         logTable.user_agent = escapeAudit(tostring(ngx.var.http_user_agent or ''), 512)
     end
-    if not audit then
+    if audit_kind == 'capacity' and self._file_upload then
+        logTable.request_data = self:auditBody() -- upload marker only, never file bytes
+    elseif not audit and audit_kind ~= 'capacity' then
         logTable.query_string = escapeAudit(redactFormSecrets(tostring(ngx.var.args or '')), 2048)
         logTable.request_data = self:auditBody()
         logTable.headers = {}
@@ -505,8 +523,7 @@ function Waf:recordRequest(rule, body, audit_kind, audit_reason)
             end
         end
     end
-    local max_len = math.max(1024, math.min(65536, tonumber(WAF_CONFIG.log_message_limit) or 8192))
-    local logStr = encodeLogBounded(logTable, max_len)
+    local logStr = encodeLogBounded(logTable)
     if logStr then
         asyncLog(self.host, logStr)
     else
@@ -626,30 +643,9 @@ end
 
 function Waf:isBigRequest()
     local max_body_size = tonumber(WAF_CONFIG["body_max_size"]) or (1024 * 1024)
-    -- 非 monitor 模式：优先用 Content-Length 判定。超大上传声明即拒绝，不把 5MiB 读进 Lua
-    -- 只为算长度（body 读取失败时 attack() 仍按 413 处理，不会静默放行）。
-    if WAF_CONFIG["mode"] ~= "monitor" then
-        local size = 0
-        for k, v in pairs(self.headers) do
-            size = size + #k
-            if type(v) == "table" then
-                for _, vv in ipairs(v) do size = size + #vv end
-            else
-                size = size + #v
-            end
-        end
-        size = size + (tonumber(ngx.var.content_length) or 0) + #ngx.var.request_method + #(ngx.var.request_uri or "")
-        if size <= max_body_size then
-            return false
-        end
-        return size
-    end
-    -- monitor 模式只记录不拦截，必须实测 chunked body 长度
-    local body_size = self:calculateRequestSize()
-    if body_size > max_body_size then
-        return true
-    end
-    return false
+    -- 与 client_max_body_size 同口径；无声明长度时由 readBody 有界实读。
+    local size = tonumber(ngx.var.content_length) or 0
+    return size > max_body_size and size
 end
 
 -- 诊断仅包含路径，排除查询参数、请求头和正文。限制外部字段长度并转义控制字符。
@@ -893,7 +889,7 @@ function Waf:auditBody()
     return self._audit_body
 end
 
--- 读取并缓存请求 body（一次性）：避免 attack 和 calculateRequestSize 重复 read_body + io.open
+-- 读取并缓存请求 body（一次性）：避免检查和审计重复 read_body + io.open
 function Waf:_getRawBody()
     if self._raw_body_cached then
         return self._raw_body
@@ -948,6 +944,13 @@ local function collectMatch(self, rule, pattern, item)
     end
 end
 
+local function capacityLimit(self, name, reason)
+    local monitor = WAF_CONFIG.mode == 'monitor'
+    self._rule_action = monitor and 'monitor' or 'reject'
+    self:recordRequest(name, '', 'capacity', reason)
+    if not monitor then self:retStatus(413, reason) end
+end
+
 function Waf:attack()
     local max_decode_count = tonumber(WAF_CONFIG["decode_max_count"] or 10)
     local raw_uri = ngx.var.request_uri or ""
@@ -984,7 +987,7 @@ function Waf:attack()
 
     local raw_body = self:_getRawBody()
     if raw_body == nil then
-        if WAF_CONFIG.mode ~= 'monitor' then self:retStatus(413, 'Request scan limit exceeded') end
+        capacityLimit(self, 'Request scan limit', 'Request scan limit exceeded')
         return
     end
     local content_type = ngx.var.content_type or self.headers['content-type'] or ''
@@ -1014,8 +1017,7 @@ function Waf:attack()
     end
     if parse_err == decoder.FILE_LIMIT_ERROR then
         self._file_upload = true
-        self:recordRequest('File scan limit', '')
-        if WAF_CONFIG.mode ~= 'monitor' then self:retStatus(413, 'File scan limit exceeded') end
+        capacityLimit(self, 'File scan limit', 'File scan limit exceeded')
         return
     end
     if not visible then
@@ -1042,6 +1044,11 @@ function Waf:attack()
     if raw_body ~= '' and is_json_media then
         local values, err = decoder.json_values(raw_body)
         if not values then
+            if err == decoder.JSON_LIMIT_ERROR then
+                self.count:Incr('json_limit_requests')
+                capacityLimit(self, 'JSON complexity limit', err)
+                return
+            end
             if self:inAttack('Invalid JSON body', '', 'high', err, self.possibly_count) then self:ret403('Invalid JSON body') end
             return
         end
@@ -1093,37 +1100,7 @@ function Waf:attack()
     end
 end
 
-function Waf:calculateRequestSize()
-    local headers_size = 0
-    for k, v in pairs(self.headers) do
-        headers_size = headers_size + #k
-        if type(v) == "table" then
-            for _, vv in ipairs(v) do
-                headers_size = headers_size + #vv
-            end
-        else
-            headers_size = headers_size + #v
-        end
-    end
-
-    -- chunked 传输无 content_length，复用已缓存的 body 长度（避免重复读文件）
-    local body_length = tonumber(ngx.var.content_length)
-    if not body_length then
-        local body = self:_getRawBody()
-        if body == nil then return math.huge end
-        body_length = #body
-    end
-    local method_size = #ngx.req.get_method()
-    local uri_size = #ngx.var.request_uri
-
-    return headers_size + body_length + method_size + uri_size
-end
-
 function Waf:process()
-    -- 名单热更新：管理员改动 IP 黑白名单 / Host 白名单后，本 worker 下一次请求即生效（无需重载 nginx）
-    if ensure_config_fresh then ensure_config_fresh() end
-    if ensure_lists_fresh then ensure_lists_fresh() end
-
     -- 人机验证提交入口：必须在统计/名单/CC 判定之前处理，否则验证请求自身会被计入 CC 计数
     if challenge.is_verify_request(ngx.var.uri) then
         if WAF_CONFIG.mode ~= 'off' and not self:isWhiteIp() and self:checkRegion() then return end
@@ -1245,8 +1222,7 @@ function Waf:process()
     local oversize = self:isBigRequest()
     if oversize and not is_monitor then
         ngx.log(ngx.WARN, "Big request: ", self.ip, " declared size ", oversize)
-        self:recordRequest("Request size limit", "")
-        self:ret403("Request body is too large")
+        capacityLimit(self, 'Request size limit', 'Request body is too large')
         return
     end
     if oversize then
@@ -1257,9 +1233,6 @@ function Waf:process()
 end
 
 if ngx and ngx.get_phase and ngx.get_phase() == "access" then
-    -- Refresh before constructing request-local thresholds from configuration.
-    if ensure_config_fresh then ensure_config_fresh() end
-    if ensure_lists_fresh then ensure_lists_fresh() end
     local myWaf = Waf:new()
     myWaf:process()
 end
