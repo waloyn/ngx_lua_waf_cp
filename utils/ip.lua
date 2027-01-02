@@ -514,6 +514,31 @@ function _M.parseCidr(cidr)
     return ips
 end
 
+-- Some resty.maxminddb versions do not expose metadata. Read only the final
+-- MMDB metadata section. Unsupported key encodings are reported as unknown.
+local buildEpoch
+local function readBuildEpoch(file)
+    local size = file:seek('end')
+    if not size or not file:seek('set', math.max(0, size-131072)) then return end
+    local tail = file:read(131072) or ''
+    local _, marker = tail:find('\171\205\239MaxMind.com',1,true)
+    if not marker then return end
+    local _, pos = tail:find('\075build_epoch',marker+1,true)
+    if not pos then return end
+    local bytes, extendedType = tail:byte(pos+1,pos+2)
+    if extendedType ~= 2 or bytes < 1 or bytes > 8 or pos+2+bytes > #tail then return end
+    local epoch = 0
+    for i=pos+3,pos+2+bytes do epoch = epoch*256 + tail:byte(i) end
+    if epoch > 0 and epoch < 4102444800 then return epoch end
+end
+
+function _M.geoMetadata()
+    if not buildEpoch then return {update_status='unknown'} end
+    local age = math.floor((ngx.time()-buildEpoch)/86400)
+    return {build_epoch=buildEpoch, build_date=os.date('!%Y-%m-%d',buildEpoch), age_days=age,
+        update_status=age < 0 and 'clock_skew' or age >= 90 and 'stale' or 'recent'}
+end
+
 -- 初始化失败只记录一次；配置重载允许在依赖/文件修复后重新尝试。
 local function initGeoIP(retry)
     if retry and not geo then geo_init_tried = false end
@@ -533,6 +558,7 @@ local function initGeoIP(retry)
     local path = CURRENT_PATH .. 'conf.d/GeoLite2-Country.mmdb'
     local f = io.open(path, 'rb')
     if not f then return unavailable('database_missing') end
+    local epoch = readBuildEpoch(f)
     f:close()
     local initialized, ready = pcall(function()
         if not db.initted() then
@@ -547,7 +573,7 @@ local function initGeoIP(retry)
     if not queried or (not result and err ~= nil and err ~= 'not found') then
         return unavailable('database_query_failed')
     end
-    geo, geo_error = db, nil
+    geo, geo_error, buildEpoch = db, nil, epoch
     return geo
 end
 

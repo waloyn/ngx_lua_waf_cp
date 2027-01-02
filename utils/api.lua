@@ -1,10 +1,8 @@
 local _M = {}
 local cjson = require "cjson.safe"
-local cache = require "cache"
 local logger = require "logger"
 local localFile = require "localFile"
 local ipUtil = require "ip"
-local countMod = require "count"
 
 -- 攻击目标与类型映射字典（对齐安全分析报告）
 local TARGET_MAPPING = {
@@ -41,57 +39,7 @@ local function ensure_array(t)
     return t
 end
 
--- 解析查询周期涵盖的日期列表与过滤小时
-local function getPeriodDates(p, now_ts, baseLogsPath)
-    local dates = {}
-    local filter_hour = nil
-    local period_label = "启动至今"
-
-    if p == "hour" then
-        table.insert(dates, os.date("%Y-%m-%d", now_ts))
-        local ct = os.date("*t", now_ts)
-        filter_hour = ct and ct.hour or 0
-        period_label = "当前小时"
-    elseif p == "day" then
-        table.insert(dates, os.date("%Y-%m-%d", now_ts))
-        period_label = "今日"
-    elseif p == "week" then
-        for i = 0, 6 do
-            table.insert(dates, os.date("%Y-%m-%d", now_ts - (i * 86400)))
-        end
-        period_label = "7 天"
-    elseif p == "month" then
-        for i = 0, 29 do
-            table.insert(dates, os.date("%Y-%m-%d", now_ts - (i * 86400)))
-        end
-        period_label = "30 天"
-    else -- "process"
-        local is_windows = package.config:sub(1, 1) == "\\"
-        local cmd
-        if is_windows then
-            cmd = 'dir /b /ad "' .. baseLogsPath:gsub("/", "\\") .. '" 2>nul'
-        else
-            cmd = 'ls -1 "' .. baseLogsPath .. '" 2>/dev/null'
-        end
-        local p_handle = io.popen(cmd)
-        if p_handle then
-            for line in p_handle:lines() do
-                local d = line:match("(%d%d%d%d%-%d%d%-%d%d)")
-                if d then
-                    table.insert(dates, d)
-                end
-            end
-            p_handle:close()
-        end
-        if #dates == 0 then
-            for i = 0, 29 do
-                table.insert(dates, os.date("%Y-%m-%d", now_ts - (i * 86400)))
-            end
-        end
-        period_label = "启动至今"
-    end
-    return dates, filter_hour, period_label
-end
+local history = require 'stat_history'
 
 -- Read bounded tails, discard a partial first line, and limit decode work.
 local function logLines(file, budget)
@@ -116,149 +64,19 @@ local function isRegion(item)
 end
 
 local function isAudit(item)
-    return item.audit_only == true or item.attack_type == 'Request Audited'
-end
-
--- 扫描指定日期列表的WAF攻击日志文件，深度聚合安全态势指标与明细
-local function scanPeriodLogs(dates, filter_hour, baseLogsPath)
-    local log_records = {}
-    local log_vuln_count = 0
-    local log_cc_count = 0
-    local log_type_counts = {}
-    local log_target_counts = { ["数据"] = 0, ["应用"] = 0, ["服务器"] = 0, ["文件"] = 0, ["其他"] = 0 }
-    local log_geo_counts = {}
-    local log_vuln_hourly = {}
-    local log_cc_hourly = {}
-    for i = 0, 23 do
-        log_vuln_hourly[i] = 0
-        log_cc_hourly[i] = 0
-    end
-    local log_attacker_ips = {}
-    local log_vuln_ips = {}
-    local log_cc_ips = {}
-    local log_domains = {}
-    local first_vuln = nil
-    local last_attack = nil
-    local budget, opened = 4194304, 0
-
-    for _, date_str in ipairs(dates) do
-        if budget <= 0 or opened >= 64 then break end
-        local day_dir = baseLogsPath .. "/" .. date_str
-        local files = localFile.getFiles(day_dir)
-        if files and #files > 0 then
-            for _, fn in ipairs(files) do
-                if budget <= 0 or opened >= 64 then break end
-                if fn:match("%.log$") then
-                    local fh = io.open(day_dir .. "/" .. fn, "r")
-                    if fh then
-                        opened = opened + 1
-                        local lines, bytes = logLines(fh, budget)
-                        budget = budget - bytes
-                        for line in lines do
-                            if #log_records >= 10000 then budget = 0;break end
-                            local item = cjson.decode(line)
-                            if type(item) == 'table' and type(item.attack_type) == 'string'
-                                and not isAudit(item) and not isRegion(item) then
-                                local req_time = item.request_time or ""
-                                local h = tonumber(req_time:match("%s(%d%d):")) or 0
-                                if not filter_hour or h == filter_hour then
-                                    local cat_name, cat_key, target, is_cc = countMod.classifyAttack(item.attack_type, item.request_uri)
-                                    local host = (item.headers and item.headers.host) or fn:gsub("%.log$", "")
-                                    local ip = item.ip or "unknown"
-                                    local loc = item.ip_location or ipUtil.getIPLocation(ip)
-                                    local country = loc:match("^([^-]+)") or loc
-                                    if country == "内网IP" then country = "局域网" end
-
-                                    log_domains[host] = true
-                                    log_type_counts[cat_name] = (log_type_counts[cat_name] or 0) + 1
-                                    log_target_counts[target] = (log_target_counts[target] or 0) + 1
-                                    log_geo_counts[country] = (log_geo_counts[country] or 0) + 1
-
-                                    if is_cc then
-                                        log_cc_count = log_cc_count + 1
-                                        log_cc_hourly[h] = (log_cc_hourly[h] or 0) + 1
-                                        log_cc_ips[ip] = (log_cc_ips[ip] or 0) + 1
-                                    else
-                                        log_vuln_count = log_vuln_count + 1
-                                        log_vuln_hourly[h] = (log_vuln_hourly[h] or 0) + 1
-                                        log_vuln_ips[ip] = (log_vuln_ips[ip] or 0) + 1
-                                        if not first_vuln or (req_time ~= "" and req_time < first_vuln.time) then
-                                            first_vuln = {
-                                                time = req_time,
-                                                ip = ip,
-                                                location = loc,
-                                                type = cat_name
-                                            }
-                                        end
-                                    end
-                                    log_attacker_ips[ip] = (log_attacker_ips[ip] or 0) + 1
-
-                                    if not last_attack or (req_time ~= "" and req_time > last_attack.time) then
-                                        last_attack = {
-                                            time = req_time,
-                                            ip = ip,
-                                            location = loc,
-                                            type = cat_name
-                                        }
-                                    end
-
-                                    table.insert(log_records, {
-                                        host = host,
-                                        attack_type = item.attack_type or cat_name,
-                                        type = item.attack_type or cat_name,
-                                        category = cat_name,
-                                        raw_type = item.attack_type or cat_name,
-                                        target = target,
-                                        ip = ip,
-                                        location = loc,
-                                        url = item.request_uri or item.url or item.uri or "/",
-                                        uri = item.request_uri or item.url or item.uri or "/",
-                                        request_uri = item.request_uri or item.url or item.uri or "/",
-                                        payload = (item.request_data ~= "" and item.request_data) or item.data or item.post_data or "",
-                                        request_data = item.request_data or "",
-                                        time = req_time,
-                                        method = item.http_method or "GET",
-                                        raw = item
-                                    })
-                                end
-                            end
-                        end
-                        fh:close()
-                    end
-                end
-            end
-        end
-    end
-
-    return {
-        records = log_records,
-        sampled = true, -- bounded tails, not a claim of complete historical aggregation
-        vuln_count = log_vuln_count,
-        cc_count = log_cc_count,
-        type_counts = log_type_counts,
-        target_counts = log_target_counts,
-        geo_counts = log_geo_counts,
-        vuln_hourly = log_vuln_hourly,
-        cc_hourly = log_cc_hourly,
-        attacker_ips = log_attacker_ips,
-        vuln_ips = log_vuln_ips,
-        cc_ips = log_cc_ips,
-        domains = log_domains,
-        first_vuln = first_vuln,
-        last_attack = last_attack
-    }
+    return item.audit_only == true or item.attack_type == 'Request Audited' or item.audit_kind == 'capacity'
+        or item.attack_type == 'Request size limit' or item.attack_type == 'File scan limit'
 end
 
 -- 保存后需要立即生效的名单文件（IP 黑名单 / IP 白名单 / Host 白名单）
 local HOT_RELOAD_FILES = { blackIp = true, whiteIp = true, whitehost = true }
 
--- 名单热更新：把名单文件的磁盘变更广播给所有 worker（由 init.lua 提供的全局函数，基于 nova_waf 共享字典版本号）
+-- 名单热更新仅替换已发布镜像中的名单，不发布其他草稿。
 local function signalListsChanged()
-    if notify_lists_changed then
-        notify_lists_changed()
-    else
-        ngx.log(ngx.WARN, "notify_lists_changed is unavailable, list changes take effect only after reload")
+    if not notify_lists_changed or not notify_lists_changed() then
+        return false, '名单已写盘，未发布。请检查服务日志并重试保存。', 503
     end
+    return true
 end
 
 -- 校验规则文件名（严格白名单：仅允许字母、数字、下划线并以 .lua 结尾，阻断 ../ 与 Windows 反斜杠 \ 穿越）
@@ -283,12 +101,17 @@ local function mergeStatKey(stats, ip_counts, attacker_ip_counts, vuln_ip_counts
     local sub_key = key:match("^count_(.+)$") or key:match("^hourly_(.+)$")
     if not sub_key then return end
 
+    local overflow = sub_key:match('^(.+)_overflow$')
+    if overflow then
+        stats.other[overflow] = (stats.other[overflow] or 0) + val
+        return
+    end
     if sub_key == "reqCount" then
         stats.total_requests = stats.total_requests + val
         return
     end
 
-    if sub_key == "suspicious_requests" or sub_key == "rule_hits" or sub_key == 'geo_denied_requests' then
+    if sub_key == 'json_limit_requests' or sub_key == "suspicious_requests" or sub_key == "rule_hits" or sub_key == 'geo_denied_requests' then
         stats[sub_key] = stats[sub_key] + val
         return
     end
@@ -316,7 +139,6 @@ local function mergeStatKey(stats, ip_counts, attacker_ip_counts, vuln_ip_counts
     -- 人机挑战统计（下发 / 通过 / 失败），并按挑战类型细分
     local chal_result, chal_kind = sub_key:match("^challenge_(%a+)_([%w]+)$")
     if chal_result then
-        stats.challenge[chal_result] = (stats.challenge[chal_result] or 0) + val
         local type_key = chal_result .. ":" .. chal_kind
         stats.challenge_by_type[type_key] = (stats.challenge_by_type[type_key] or 0) + val
         return
@@ -452,71 +274,13 @@ local function finalizeStats(stats, ip_counts, attacker_ip_counts, vuln_ip_count
     end
     ensure_array(stats.top_ips)
 
-    -- 2. 合并日志分析得到的高精度数据
-    if log_res then
-        if log_res.vuln_count > 0 or log_res.cc_count > 0 then
-            stats.vuln_requests = math.max(stats.vuln_requests, log_res.vuln_count)
-            stats.cc_requests = math.max(stats.cc_requests, log_res.cc_count)
-
-            for cat, cnt in pairs(log_res.type_counts) do
-                stats.attack_types_detail[cat] = math.max(stats.attack_types_detail[cat] or 0, cnt)
-            end
-
-            for tgt, cnt in pairs(log_res.target_counts) do
-                stats.attack_targets[tgt] = math.max(stats.attack_targets[tgt] or 0, cnt)
-            end
-
-            for geo, cnt in pairs(log_res.geo_counts) do
-                geo_counts[geo] = math.max(geo_counts[geo] or 0, cnt)
-            end
-
-            for h = 0, 23 do
-                if (stats.attack_trend.vuln[h + 1] or 0) == 0 and (log_res.vuln_hourly[h] or 0) > 0 then
-                    stats.attack_trend.vuln[h + 1] = log_res.vuln_hourly[h]
-                end
-                if (stats.attack_trend.cc[h + 1] or 0) == 0 and (log_res.cc_hourly[h] or 0) > 0 then
-                    stats.attack_trend.cc[h + 1] = log_res.cc_hourly[h]
-                end
-            end
-
-            for ip, cnt in pairs(log_res.attacker_ips) do
-                attacker_ip_counts[ip] = math.max(attacker_ip_counts[ip] or 0, cnt)
-            end
-            for ip, cnt in pairs(log_res.vuln_ips) do
-                vuln_ip_counts[ip] = math.max(vuln_ip_counts[ip] or 0, cnt)
-            end
-            for ip, cnt in pairs(log_res.cc_ips) do
-                cc_ip_counts[ip] = math.max(cc_ip_counts[ip] or 0, cnt)
-            end
-        end
-    end
-
-    -- 3. 补全攻击数与拦截率
-    if stats.vuln_requests == 0 and stats.cc_requests == 0 and stats.blocked_requests > 0 then
-        local cc_attacks = stats.attack_types["cc"] or 0
-        stats.cc_requests = cc_attacks
-        stats.vuln_requests = math.max(0, stats.blocked_requests - stats.geo_denied_requests - cc_attacks)
-    end
-
+    -- 精确计数只取自计数器。拒绝、区域限制、挑战和抽样记录不能推导出检测量。
     local total_detected_attacks = stats.vuln_requests + stats.cc_requests
-    if total_detected_attacks == 0 then
-        total_detected_attacks = math.max(0, stats.blocked_requests - stats.geo_denied_requests)
-    end
-
-    -- Detection, challenge and denial are different events. Never invent blocked requests.
 
     if stats.total_requests > 0 then
         stats.block_rate = string.format("%.2f%%", (stats.blocked_requests / stats.total_requests) * 100)
     else
         stats.block_rate = "0%"
-    end
-
-    -- 4. 汇总总攻击时序曲线
-    for i = 1, 24 do
-        local sum_h = (stats.attack_trend.vuln[i] or 0) + (stats.attack_trend.cc[i] or 0)
-        if (stats.attack_trend.total[i] or 0) < sum_h then
-            stats.attack_trend.total[i] = sum_h
-        end
     end
 
     -- 5. 统计攻击者去重 IP 数量及类型数
@@ -546,22 +310,15 @@ local function finalizeStats(stats, ip_counts, attacker_ip_counts, vuln_ip_count
     -- 6. 域名数量统计
     local domain_cnt = 0
     for _ in pairs(stats.host_distribution) do domain_cnt = domain_cnt + 1 end
-    if domain_cnt == 0 and log_res and log_res.domains then
-        for _ in pairs(log_res.domains) do domain_cnt = domain_cnt + 1 end
-    end
-    stats.domain_count = domain_cnt > 0 and domain_cnt or 1
-
-    -- 7. 黑名单查询集合
-    local black_set = {}
-    local bl = _M.getBlackList()
-    for _, bip in ipairs(bl) do black_set[bip] = true end
+    stats.domain_count = domain_cnt
+    local black_set = BLACK_IP_SET or {}
 
     -- 8. 恶意 IP 列表生成
     local function buildIpRank(map, total_cnt, default_type)
         local list = {}
         for ip, count in pairs(map) do
             local pct = total_cnt > 0 and string.format("%.3f%%", (count / total_cnt) * 100) or "0%"
-            local loc = ipUtil.getIPLocation(ip)
+            local loc = log_res.locations[ip] or '-'
             local ip_t = default_type
             if not ip_t then
                 if vuln_ip_counts[ip] and cc_ip_counts[ip] then
@@ -582,6 +339,8 @@ local function finalizeStats(stats, ip_counts, attacker_ip_counts, vuln_ip_count
             })
         end
         table.sort(list, function(a, b) return a.count > b.count end)
+        if #list > 100 then stats.coverage.rank_truncated = true end
+        for i = #list, 101, -1 do list[i] = nil end
         for idx, item in ipairs(list) do
             item.rank = idx
         end
@@ -725,12 +484,12 @@ function _M.getGeoStatus()
     local ready, err = ipUtil.geoReady(true)
     local policy = WAF_CONFIG._geo_policy
     return { ready = ready, error = err, country_codes = require('geo').codes,
+        database = ipUtil.geoMetadata(), publication = require('publication').status(),
         active_policy = policy and policy.mode or 'off', version = policy and policy.version or 0 }
 end
 
 -- 获取统计数据（默认：今日；支持快捷筛选项：hour / day / week / month / process）
 function _M.getStats(period)
-    local countCache = require("cache"):new("nova_waf_count")
     if type(period) ~= 'string' then period = nil end
     local p = (period or "day"):lower()
     if p == "" or p == "today" then
@@ -743,12 +502,14 @@ function _M.getStats(period)
         p = "month"
     end
 
-    local base_path = (WAF_CONFIG and WAF_CONFIG["log_path"]) or (CURRENT_PATH .. "../logs/waf")
     local now_ts = ngx.time()
-    local dates_to_scan, filter_hour, period_label = getPeriodDates(p, now_ts, base_path)
+    local labels = { hour='当前小时', day='今日', week='7 天', month='30 天', process='启动至今' }
+    if not labels[p] then p = 'day' end
 
     local stats = {
         total_requests = 0,
+        json_limit_requests = 0,
+        other = {},
         suspicious_requests = 0,
         rule_hits = 0,
         blocked_requests = 0,
@@ -811,79 +572,13 @@ function _M.getStats(period)
     local cc_ip_counts = {}
     local geo_counts = {}
 
-    -- 1. 当前小时统计
-    if p == "hour" then
-        countCache:getAllPrefixKeys("hourly_", function(key)
-            local val = tonumber(countCache:cacheGet(key)) or 0
-            mergeStatKey(stats, ip_counts, attacker_ip_counts, vuln_ip_counts, cc_ip_counts, geo_counts, key, val)
-        end)
-        local direct_req = tonumber(countCache:cacheGet("hourly_reqCount")) or 0
-        if stats.total_requests < direct_req then stats.total_requests = direct_req end
-        local direct_deny = tonumber(countCache:cacheGet("hourly_reqDenyCount")) or 0
-        if stats.blocked_requests < direct_deny then stats.blocked_requests = direct_deny end
-
-        local log_res = scanPeriodLogs(dates_to_scan, filter_hour, base_path)
-        return finalizeStats(stats, ip_counts, attacker_ip_counts, vuln_ip_counts, cc_ip_counts, geo_counts, log_res, period_label)
+    local totals, sample, coverage = history.read(p, now_ts)
+    stats.coverage = coverage
+    stats.log_dropped_since_start = ngx.shared.nova_waf_count:get('log_dropped') or 0
+    for key, value in pairs(totals) do
+        mergeStatKey(stats, ip_counts, attacker_ip_counts, vuln_ip_counts, cc_ip_counts, geo_counts, key, value)
     end
-
-    -- 2. 进程启动以来的总计（默认项，永不按小时清空）
-    if p == "process" then
-        countCache:getAllPrefixKeys("count_", function(key)
-            local val = tonumber(countCache:cacheGet(key)) or 0
-            mergeStatKey(stats, ip_counts, attacker_ip_counts, vuln_ip_counts, cc_ip_counts, geo_counts, key, val)
-        end)
-        local direct_req = tonumber(countCache:cacheGet("count_reqCount")) or 0
-        if stats.total_requests < direct_req then stats.total_requests = direct_req end
-        local direct_deny = tonumber(countCache:cacheGet("count_reqDenyCount")) or 0
-        if stats.blocked_requests < direct_deny then stats.blocked_requests = direct_deny end
-
-        local log_res = scanPeriodLogs(dates_to_scan, nil, base_path)
-        return finalizeStats(stats, ip_counts, attacker_ip_counts, vuln_ip_counts, cc_ip_counts, geo_counts, log_res, period_label)
-    end
-
-    -- 3. 按日/周/月聚合（读取归档磁盘 JSON + 内存中当前小时数据）
-    local num_days = (p == "week" and 7) or (p == "month" and 30) or 1
-    local count_dir = base_path .. "/count/"
-
-    for i = 0, num_days - 1 do
-        local date_str = os.date("%Y-%m-%d", now_ts - (i * 86400))
-        local day_dir = count_dir .. date_str
-        for h = 0, 23 do
-            local fn = string.format("%s/%02d.json", day_dir, h)
-            local f = io.open(fn, "r")
-            if not f then
-                fn = string.format("%s/%d.json", day_dir, h)
-                f = io.open(fn, "r")
-            end
-            if f then
-                local content = f:read("*a")
-                f:close()
-                if content and content ~= "" then
-                    for block in content:gmatch("%b{}") do
-                        local obj = cjson.decode(block)
-                        if type(obj) == "table" then
-                            for k, v in pairs(obj) do
-                                mergeStatKey(stats, ip_counts, attacker_ip_counts, vuln_ip_counts, cc_ip_counts, geo_counts, k, v)
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end
-
-    -- 加上当前小时内存中未落盘的动态计数
-    countCache:getAllPrefixKeys("hourly_", function(key)
-        local val = tonumber(countCache:cacheGet(key)) or 0
-        mergeStatKey(stats, ip_counts, attacker_ip_counts, vuln_ip_counts, cc_ip_counts, geo_counts, key, val)
-    end)
-    local direct_req = tonumber(countCache:cacheGet("hourly_reqCount")) or 0
-    if stats.total_requests < direct_req then stats.total_requests = direct_req end
-    local direct_deny = tonumber(countCache:cacheGet("hourly_reqDenyCount")) or 0
-    if stats.blocked_requests < direct_deny then stats.blocked_requests = direct_deny end
-
-    local log_res = scanPeriodLogs(dates_to_scan, nil, base_path)
-    return finalizeStats(stats, ip_counts, attacker_ip_counts, vuln_ip_counts, cc_ip_counts, geo_counts, log_res, period_label)
+    return finalizeStats(stats, ip_counts, attacker_ip_counts, vuln_ip_counts, cc_ip_counts, geo_counts, sample, labels[p])
 end
 
 -- 获取攻击类型分布（使用已定义的 nova_waf_count 共享内存字典）
@@ -916,7 +611,7 @@ function _M.getBlackList()
     local file = io.open(CURRENT_PATH .. "conf.d/blackIp", "r")
     if file then
         for line in file:lines() do
-            line = line:gsub("[\r\n]+", "")
+            line = ipUtil.trim(line:match('^[^#]*') or '')
             if line ~= "" then
                 table.insert(blacklist, line)
             end
@@ -930,12 +625,20 @@ end
 function _M.reloadConfig()
     if not reload_waf_transaction or not notify_config_changed then return false, '配置加载器不可用' end
     local store = require 'file_store'
-    return store.withLock(CURRENT_PATH .. 'reload', function()
+    return store.withPublishLock(function()
+        if not ensure_config_fresh() then return false, '当前进程尚未应用上次发布，请重试' end
         local snapshot = snapshot_waf_state()
         local ok, err = reload_waf_transaction()
-        if not ok then return false, '配置重载失败: ' .. tostring(err) end
-        local notified, notify_err = notify_config_changed()
-        if not notified then restore_waf_state(snapshot);return false, '版本广播失败: ' .. tostring(notify_err) end
+        if not ok then
+            ngx.log(ngx.ERR, 'WAF configuration reload failed: ', err)
+            return false, '配置重载失败，保留原版本。请检查配置、规则清单及 GeoIP 状态。'
+        end
+        local called, notified, notify_err = pcall(notify_config_changed)
+        if not called or not notified then
+            restore_waf_state(snapshot)
+            ngx.log(ngx.ERR, 'WAF publication failed: ', tostring(called and notify_err or notified))
+            return false, '版本发布失败，保留原版本。请检查共享字典容量及服务日志。'
+        end
         return true, '配置/规则/名单已验证并广播到各 worker；waf.lua、utils/*.lua、init.lua、header.lua、exit.lua 等 Lua 代码变更仍需 nginx -s reload'
     end)
 end
@@ -944,20 +647,21 @@ local function updateList(name, ip, remove)
     if type(ip) == 'string' then ip = ipUtil.trim(ip) end
     if type(ip) ~= 'string' or not (ipUtil.isValidIP(ip) or ipUtil.parseCidrRange(ip)) then return false end
     local store, path = require('file_store'), CURRENT_PATH .. 'conf.d/' .. name
-    return store.withLock(path, function()
+    return store.withPublishLock(function()
         local f = io.open(path, 'r')
         if not f then return false end
-        local lines, found = {}, false
+        local lines, found = {}, 0
         for line in f:lines() do
-            local value = line:match('^%s*(.-)%s*$')
-            if value == ip then found = true end
+            local value = ipUtil.trim(line:match('^[^#]*') or '')
+            if value == ip then found = found + 1 end
             if not remove or value ~= ip then lines[#lines+1] = line end
         end
         f:close()
-        if not remove and not found then lines[#lines+1] = ip end
-        local ok = store.write(path, table.concat(lines, '\n') .. '\n')
-        if ok then signalListsChanged() end
-        return ok
+        local changed = remove and found or (found == 0 and 1 or 0)
+        if not remove and changed > 0 then lines[#lines+1] = ip end
+        if changed > 0 and not store.write(path, table.concat(lines, '\n') .. '\n') then return false end
+        local ok, message, status = signalListsChanged()
+        return ok, message, status, changed
     end)
 end
 
@@ -970,7 +674,7 @@ function _M.getWhiteList()
     local file = io.open(CURRENT_PATH .. "conf.d/whiteIp", "r")
     if file then
         for line in file:lines() do
-            line = line:gsub("[\r\n]+", "")
+            line = ipUtil.trim(line:match('^[^#]*') or '')
             if line ~= "" then
                 table.insert(whitelist, line)
             end
@@ -1035,8 +739,22 @@ function _M.getRuleContent(ruleFile)
     return nil
 end
 
+-- ETags are optimistic concurrency tokens, not credentials. Normalize Windows line endings.
+function _M.revision(content)
+    return content and ngx.md5((content:gsub('\r\n','\n')))
+end
+local function saveDraft(path, content, revision, current, publish)
+    if type(revision) ~= 'string' then return false, '请先读取最新文件版本', 428 end
+    if not current or revision ~= _M.revision(current) then
+        return false, '文件已被其他编辑者修改，未覆盖磁盘内容。', 409
+    end
+    if not require('file_store').write(path,content) then return false end
+    if publish then return signalListsChanged() end
+    return true
+end
+
 -- 更新规则配置（含文件名白名单校验与空环境沙箱语法/结构预检）
-function _M.updateRule(ruleFile, ruleContent)
+function _M.updateRule(ruleFile, ruleContent, revision)
     if not isValidRuleFile(ruleFile) then
         ngx.log(ngx.WARN, "Rejected invalid rule file name on update: ", tostring(ruleFile))
         return false
@@ -1048,7 +766,9 @@ function _M.updateRule(ruleFile, ruleContent)
     end
     local store = require 'file_store'
     local path = CURRENT_PATH .. 'rules/' .. ruleFile
-    return store.withLock(path, function() return store.write(path, ruleContent) end)
+    return store.withPublishLock(function()
+        return saveDraft(path,ruleContent,revision,_M.getRuleContent(ruleFile))
+    end)
 end
 
 -- 读取配置文件
@@ -1079,7 +799,7 @@ function _M.switchRule(ruleFile, enabled)
     if not isValidRuleFile(ruleFile) or type(enabled) ~= 'boolean' then return false end
     local key = 'exp_' .. ruleFile:match('^([%w_]+)%.lua$')
     local store, path = require('file_store'), CURRENT_PATH .. 'conf.d/waf.conf'
-    return store.withLock(path, function()
+    return store.withPublishLock(function()
         local f = io.open(path, 'r')
         if not f then return false end
         local lines, found = {}, false
@@ -1098,7 +818,7 @@ function _M.switchRule(ruleFile, enabled)
 end
 
 -- 保存配置文件
-function _M.saveFile(fileName, content)
+function _M.saveFile(fileName, content, revision)
     -- 只允许保存conf.d目录下的特定文件
     local allowedFiles = {
         blackIp = true,
@@ -1126,14 +846,12 @@ function _M.saveFile(fileName, content)
     end
 
     local store, path = require('file_store'), CURRENT_PATH .. 'conf.d/' .. fileName
-    return store.withLock(path, function()
-        local ok = store.write(path, content)
-        if ok and HOT_RELOAD_FILES[fileName] then signalListsChanged() end
-        return ok
+    return store.withPublishLock(function()
+        return saveDraft(path,content,revision,_M.readFile(fileName),HOT_RELOAD_FILES[fileName])
     end)
 end
 
-local auditLabels = { suspicious = '可疑访问', business = '业务写入' }
+local auditLabels = { capacity = '检查容量限制', suspicious = '可疑访问', business = '业务写入' }
 local function matchesLogKind(item, kind)
     if not kind or kind == 'all' then return true end
     if isRegion(item) then return kind == 'region' end

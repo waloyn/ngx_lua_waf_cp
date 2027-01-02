@@ -75,10 +75,13 @@
                 <div v-if="statsError" class="error-panel" role="alert">统计加载失败：{{ statsError }}{{ loadedPeriod === statsPeriod ? '。下方为上次成功的数据。' : '' }}</div>
                 <div v-else-if="loadedPeriod !== statsPeriod" class="panel" role="status">正在加载{{ statsPeriodLabel }}统计…</div>
                 <div v-show="loadedPeriod === statsPeriod" class="stack">
+                    <p v-if="statsCoverage.incomplete" class="error-panel">历史归档缺失或不可读，汇总可能不完整。请检查服务日志。</p>
+                    <p v-if="logDropped" class="error-panel">本次启动以来有 {{ formatNumber(logDropped) }} 条日志未能保存。</p>
+                    <p v-if="otherCounts.ip || otherCounts.attacker_ip || otherCounts.host || statsCoverage.rank_truncated" class="muted">排行及来源数仅含已记录的明细。其他来源请求 {{ formatNumber(otherCounts.ip) }} 次，其他攻击来源 {{ formatNumber(otherCounts.attacker_ip) }} 次，其他域名请求 {{ formatNumber(otherCounts.host) }} 次。攻击源排行最多展示 100 项。</p>
                     <div v-show="dashboardTab === 'overview'" class="stack">
                         <div class="metrics">
                             <metric-card label="总请求量" :value="formatNumber(dashboardStats.totalRequests)" :note="`受护域名 ${dashboardStats.domainCount} 个`"></metric-card>
-                            <metric-card label="实际阻断" tone="danger-text" :value="formatNumber(dashboardStats.blockedRequests)" :note="`阻断率 ${dashboardStats.blockRate} · 区域拒绝 ${formatNumber(dashboardStats.geoDeniedRequests)}`"></metric-card>
+                            <metric-card label="实际阻断" tone="danger-text" :value="formatNumber(dashboardStats.blockedRequests)" :note="`阻断率 ${dashboardStats.blockRate} · 区域拒绝 ${formatNumber(dashboardStats.geoDeniedRequests)} · JSON 超限 ${formatNumber(dashboardStats.jsonLimitRequests)}`"></metric-card>
                             <metric-card label="可疑访问" tone="warning" :value="formatNumber(dashboardStats.suspiciousRequests)" note="审计，不计入攻击"></metric-card>
                             <metric-card label="攻击源 IP" :value="formatNumber(dashboardStats.attackIpsCount)" :note="`漏洞 ${dashboardStats.vulnIpsCount} · CC ${dashboardStats.ccIpsCount}`"></metric-card>
                         </div>
@@ -144,6 +147,7 @@
                             <button v-if="selectedAttackFilter" class="btn" @click="selectedAttackFilter = ''">清除筛选：{{ selectedAttackFilter }} ×</button>
                             <button class="btn" @click="switchPage('logs')">查看全部事件 →</button>
                         </div>
+                        <p v-if="statsCoverage.sampled" class="muted">明细仅展示 {{ statsCoverage.sample_from }} 起本次启动的最近 {{ statsCoverage.sample_limit }} 条检测样本{{ statsCoverage.truncated ? '，未覆盖全部历史' : '' }}；不用于推算总数。</p>
                         <event-table :events="displayedRecentAttacks" :disposition="getAttackDisposition" @view="viewAttackDetail" empty="已加载的事件中暂无匹配记录"></event-table>
                         <button v-if="totalRecentAttacksCount > 10" class="more" @click="toggleAttacksExpanded">{{ isAttacksExpanded ? '收起明细' : `展开全部 ${totalRecentAttacksCount} 条` }}</button>
                     </article>
@@ -218,7 +222,7 @@
                     <div class="actions"><button type="button" class="btn" @click="setLogQuickDate(0)">今日</button><button type="button" class="btn" @click="setLogQuickDate(-1)">昨日</button></div>
                     <label>事件类别<select class="field" v-model="logQuery.kind" @change="loadLogs">
                         <option value="all">全部记录</option><option value="suspicious">可疑访问</option><option value="business">业务写入</option>
-                        <option value="audit">全部审计留档</option><option value="region">区域访问控制</option><option value="behavior">行为异常</option><option value="attack">攻击与其他检测</option>
+                        <option value="audit">全部审计留档</option><option value="capacity">检查容量限制</option><option value="region">区域访问控制</option><option value="behavior">行为异常</option><option value="attack">攻击与其他检测</option>
                     </select></label>
                     <label>返回条数<select class="field" v-model.number="logQuery.limit"><option v-for="n in [100,300,500]" :value="n" :key="n">最新 {{ n }} 条</option></select></label>
                     <button class="btn btn-primary" :disabled="logsLoading">{{ logsLoading ? '查询中…' : '查询事件' }}</button>
@@ -290,7 +294,7 @@
     <div v-if="showGlobalLoading" class="global-loading show" role="status"><div class="spinner"></div>正在处理…</div>
 </div>
 <script src="static/js/ui.js?v=20261231_03"></script>
-<script src="static/js/editors.js?v=20261231_03"></script>
-<script src="static/js/app.js?v=20261231_03"></script>
+<script src="static/js/editors.js?v=runtime_01"></script>
+<script src="static/js/app.js?v=runtime_01"></script>
 </body>
 </html>

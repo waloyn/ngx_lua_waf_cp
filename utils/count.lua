@@ -4,6 +4,8 @@ _M.__index = _M
 
 -- 动态统计键默认 TTL（24 小时），防止恶意扫描随机 Referer/Host 撑爆 nova_waf_count 共享内存
 local DYNAMIC_KEY_TTL = 86400
+local history = require 'stat_history'
+local function windowTTL() return DYNAMIC_KEY_TTL - ngx.time() % DYNAMIC_KEY_TTL end
 
 -- 按前缀限制动态统计键基数：超出后归入 <prefix>overflow，防止随机 Host/Referer/IP 撑爆统计字典
 local function dynamicKey(self, prefix, value)
@@ -13,7 +15,7 @@ local function dynamicKey(self, prefix, value)
     local counter = "__dyn_count_" .. prefix
     local n = tonumber(self.cache:cacheGet(counter) or 0)
     if n >= cap then return prefix .. "overflow" end
-    local new = self.cache:cacheIncr(counter, 1, DYNAMIC_KEY_TTL)
+    local new = self.cache:cacheFixedIncr(counter, 1, windowTTL())
     if not new or tonumber(new) > cap then return prefix .. "overflow" end
     return key
 end
@@ -22,11 +24,8 @@ end
 function _M:new()
     local t = {
         KEY_PREFIX = "count_",
-        HOURLY_PREFIX = "hourly_",
         REQ_COUNT = "reqCount",
         REQ_DENY_COUNT = "reqDenyCount",
-        LAST_DAY = "lastDay",
-        LAST_DAY_HOUR = "lastDayHour",
         LOCK_KEY = "count_lock",
         cache = localCache:new("nova_waf_count"),
         lock_dict = ngx.shared.dict_locks
@@ -84,12 +83,13 @@ local function detect_os(ua)
 end
 
 function _M:addReqCount(ip)
+    if WAF_CONFIG.statistics == 'off' then return end
     self:Incr(self.REQ_COUNT)
 
     -- 记录当前小时请求趋势
     local current_time = os.date("*t", ngx.time())
     if current_time and current_time.hour then
-        self:Incr("requests_hour_" .. current_time.hour, DYNAMIC_KEY_TTL)
+        self:Incr("requests_hour_" .. current_time.hour)
     end
 
     -- 进行UA分析
@@ -114,7 +114,7 @@ function _M:addReqCount(ip)
     local referer = ngx.var.http_referer
     if referer and #referer > 0 then
         local ref_host = referer:match("^https?://([^/]+)") or referer:sub(1, 128)
-        self:Incr(dynamicKey(self, "referer_", ref_host), DYNAMIC_KEY_TTL)
+        self:Incr(dynamicKey(self, "referer_", ref_host:sub(1,128)), DYNAMIC_KEY_TTL)
     end
 
     -- 进行IP来源分析
@@ -226,7 +226,7 @@ _M.classifyAttack = classifyAttack
 
 -- 记录攻击类型分布及多维指标
 function _M:addAttackCount(ruleName, ip, host, uri)
-    if ruleName == 'Request Audited' then
+    if WAF_CONFIG.statistics == 'off' or ruleName == 'Request Audited' then
         return
     end
     if not ruleName then
@@ -240,6 +240,7 @@ function _M:addAttackCount(ruleName, ip, host, uri)
 
     -- 1. 兼容原有统计键 (attack_sqli, attack_xss, etc.)
     self:Incr("attack_" .. cat_key)
+    if cat_key == 'behavior' then self:Incr('attack_behavior_total') end
 
     -- 2. 细化中文分类统计（用于漏洞类型饼图与行为统计矩阵）
     self:Incr("atkname_" .. cat_name)
@@ -250,31 +251,38 @@ function _M:addAttackCount(ruleName, ip, host, uri)
     -- 4. 区分漏洞攻击与 CC 攻击
     if is_cc then
         self:Incr("attack_cc_total")
-        self:Incr("cc_hour_" .. hour, DYNAMIC_KEY_TTL)
+        self:Incr("cc_hour_" .. hour)
         if ip and #ip <= 64 then
             self:Incr(dynamicKey(self, "cc_ip_", ip), DYNAMIC_KEY_TTL)
         end
     else
         self:Incr("attack_vuln_total")
-        self:Incr("vuln_hour_" .. hour, DYNAMIC_KEY_TTL)
+        self:Incr("vuln_hour_" .. hour)
         if ip and #ip <= 64 then
             self:Incr(dynamicKey(self, "vuln_ip_", ip), DYNAMIC_KEY_TTL)
         end
     end
 
+    local location
     -- 5. 恶意 IP 统计与地理归属统计
     if ip and #ip <= 64 then
         self:Incr(dynamicKey(self, "attacker_ip_", ip), DYNAMIC_KEY_TTL)
         local ok, ipUtil = pcall(require, "ip")
         if ok and ipUtil and ipUtil.getIPLocation then
             local loc = ipUtil.getIPLocation(ip)
+            location = loc
             if loc and loc ~= "" then
                 local country = loc:match("^([^-]+)") or loc
                 if country == "内网IP" then country = "局域网" end
-                self:Incr("attack_geo_" .. country, DYNAMIC_KEY_TTL)
+                self:Incr("attack_geo_" .. country)
             end
         end
     end
+
+    -- Only retain display metadata. Never store the query string, headers or body in the ring.
+    history.remember({ip=ip, location=location or '-', host=(host or ''):sub(1,128),
+        request_uri=(uri or '/'):match('^[^?]*'):sub(1,512), method=ngx.req.get_method(),
+        type=cat_name, category=cat_name, attack_type=ruleName:sub(1,256), target=target, cc=is_cc})
 
     -- 6. 受攻击 HOST 统计
     if host and #host > 0 and #host <= 128 then
@@ -282,97 +290,90 @@ function _M:addAttackCount(ruleName, ip, host, uri)
     end
 end
 
--- 归档当前小时计数。deleteKeys=true 用于正常小时滚动；Worker 退出时必须 false，
--- 否则 graceful reload 会删除仍在服务的新 Worker 正在累加的共享计数。
--- 返回 true 表示无待归档数据或已成功写盘；写盘失败返回 false，调用方不得推进时段。
-function _M:save2Disk(lastDay, hour, deleteKeys)
-    if lastDay == nil or hour == nil then return true end
-    local keysData, writtenKeys = {}, {}
-    self.cache:getAllPrefixKeys(self.HOURLY_PREFIX, function(key)
-        local val = tonumber(self.cache:cacheGet(key) or 0)
-        local diskKey = key:gsub("^" .. self.HOURLY_PREFIX, self.KEY_PREFIX)
-        keysData[diskKey] = val
-        writtenKeys[#writtenKeys + 1] = key
-    end)
-    if #writtenKeys == 0 then
-        return true
-    end
-
-    -- 每个小时的数据保存为 JSON 格式，存储为 count/YYYY-MM-DD/HH.json
-    local path = "count/" .. tostring(lastDay)
-    local fileName = string.format("%02d.json", tonumber(hour) or 0)
-    local localFile = require "localFile"
-    local json = require "cjson.safe"
-    local encoded = json.encode(keysData)
-    if not encoded then return false end
-    if localFile.writeFile(path, fileName, encoded, "wb") == false then
-        return false
-    end
-    if deleteKeys then
-        for _, key in ipairs(writtenKeys) do
-            self.cache:cacheDel(key)
+-- The active hour is a high-water mark. A writer reserves its bucket before
+-- checking the mark, so a concurrent closer never deletes a live increment.
+local function prefix(id) return 'hourly_' .. id .. ':' end
+function _M:save2Disk(day, hour, final)
+    local id = day .. string.format(':%02d',hour)
+    local d = self.cache.cache
+    if final and (id >= (d:get('active_hour') or id) or (d:get('writers:'..id) or 0)>0) then return false end
+    local values, keys = {}, {}
+    local start = prefix(id)
+    for _,key in ipairs(d:get_keys(0)) do
+        if key:sub(1,#start)==start then
+            values['count_' .. key:sub(#start+1)] = d:get(key)
+            keys[#keys+1] = key
         end
+    end
+    if not history.archive(id, values, final) then return false end
+    if final then
+        for _,key in ipairs(keys) do d:delete(key) end
+        d:delete('pending:'..id)
+        d:delete('writers:'..id)
     end
     return true
 end
 
-function _M:onExitNginx()
-    if WAF_CONFIG and WAF_CONFIG["statistics"] == "off" then
-        return
-    end
-    local lastDayHour = self.cache:cacheGet(self.LAST_DAY_HOUR)
-    local lastDay = self.cache:cacheGet(self.LAST_DAY)
-    if lastDayHour == nil or lastDay == nil then
-        return
-    end
-    -- 与小时滚动共用同一把锁，避免退出归档和滚动归档并发写同一小时文件。
-    -- 退出只快照、不删除共享 hourly 键；graceful reload 后新 Worker 仍可继续累加，
-    -- 下次小时滚动会用完整一分钟/一小时计数覆盖该临时快照，避免丢数或写空 {}。
-    if not self.lock_dict or not self.lock_dict:add(self.LOCK_KEY, true, 10) then
-        return
-    end
-    pcall(function() self:save2Disk(lastDay, lastDayHour, false) end)
+local function drain(self, exiting)
+    local d = self.cache.cache
+    if not self.lock_dict:add(self.LOCK_KEY,true,60) then return false end
+    local ok, err = pcall(function()
+        local current = d:get('active_hour') or history.bucket()
+        local failed = {}
+        for _,key in ipairs(d:get_keys(0)) do
+            local id = key:match('^pending:(.+)$')
+            if id and (exiting or id < current) then
+                local final = id < current
+                -- Do not let one unreadable hour prevent later snapshots on shutdown.
+                local called, saved = pcall(self.save2Disk, self, id:sub(1,10), tonumber(id:sub(-2)), final)
+                if not called or not saved then failed[#failed+1] = id end
+            end
+        end
+        if #failed > 0 then error('could not archive '..table.concat(failed, ', ')) end
+        d:set('archived_before',current)
+    end)
     self.lock_dict:delete(self.LOCK_KEY)
+    if not ok then ngx.log(ngx.ERR, 'WAF counters retained for retry: ', err) end
+    return ok
+end
+
+function _M:onExitNginx()
+    return drain(self,true)
+end
+
+local function rollover(premature)
+    if not premature then drain(_M:new(),false) end
 end
 
 function _M:Incr(key, expireTime, amount)
-    -- 未开启统计
-    if WAF_CONFIG and WAF_CONFIG["statistics"] == "off" then
-        return
+    if WAF_CONFIG and WAF_CONFIG.statistics == 'off' then return end
+    local d = self.cache.cache
+    local id = history.bucket()
+    local active = d:get('active_hour')
+    if not active then
+        d:add('active_hour',id)
+        d:add('archived_before',id)
+        active = d:get('active_hour')
     end
-
-    local current_time = os.date("*t", ngx.time())
-    local nowDayHour = current_time.hour
-    local nowDay = ngx.today()
-
-    local lastDayHour = self.cache:cacheGet(self.LAST_DAY_HOUR)
-    local lastDay = self.cache:cacheGet(self.LAST_DAY)
-
-    -- 当日期或小时发生变化时，使用带 TTL 的原子锁执行上一时段归档落盘
-    if lastDayHour ~= nowDayHour or lastDay ~= nowDay then
-        if self.lock_dict and self.lock_dict:add(self.LOCK_KEY, true, 10) then
-            -- 双重检查，防止多 Worker 重复归档
-            local curLastHour = self.cache:cacheGet(self.LAST_DAY_HOUR)
-            local curLastDay = self.cache:cacheGet(self.LAST_DAY)
-            if curLastHour ~= nowDayHour or curLastDay ~= nowDay then
-                local archived = true
-                if curLastHour ~= nil and curLastDay ~= nil then
-                    archived = self:save2Disk(curLastDay, curLastHour, true)
-                end
-                if archived then
-                    self.cache:cacheSet(self.LAST_DAY_HOUR, nowDayHour)
-                    self.cache:cacheSet(self.LAST_DAY, nowDay)
-                end
-            end
-            self.lock_dict:delete(self.LOCK_KEY)
-        end
+    if id > active then
+        d:set('active_hour',id)
+    elseif active > id then id = active end
+    local guard = 'writers:'..id
+    if not d:incr(guard,1,0) then return end
+    active = d:get('active_hour')
+    if active and active > id then
+        d:incr(guard,-1)
+        return self:Incr(key,expireTime,amount)
     end
-
-    -- 无论是否持有归档锁，当前请求的原子递增计数：
-    -- 1. count_ 前缀作为进程启动以来的总计（保留在内存中，不被按小时删除）
-    self.cache:cacheIncr(self.KEY_PREFIX .. key, amount or 1, expireTime)
-    -- 2. hourly_ 前缀作为当前小时的独立统计（按小时归档落盘并清空）
-    self.cache:cacheIncr(self.HOURLY_PREFIX .. key, amount or 1, expireTime or DYNAMIC_KEY_TTL)
+    d:add('pending:'..id,true)
+    if expireTime == DYNAMIC_KEY_TTL then expireTime = windowTTL() end
+    self.cache:cacheFixedIncr(self.KEY_PREFIX..key, amount or 1, expireTime)
+    self.cache:cacheIncr(prefix(id)..key, amount or 1)
+    d:incr(guard,-1)
+    if d:get('archived_before') ~= id and d:add('archive_tick',true,1) then
+        local ok,err = ngx.timer.at(0,rollover)
+        if not ok then ngx.log(ngx.ERR,'Cannot schedule WAF archive: ',err) end
+    end
 end
 
 return _M

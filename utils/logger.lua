@@ -43,8 +43,7 @@ function _M:new(host)
         flush_timeout = 1,                 -- 1秒的刷新超时
 
         buffered_size = 0,                 -- 当前缓冲区大小
-        buffer_index = 0,                  -- 缓冲区索引
-        buffer_data = {},    -- 初始化一个新的表来存储缓冲数据
+        batches = {},                      -- 按事件日期分桶，写入确认后才清空
 
         host = host,                       -- 主机名（已清理非法字符）
         timer = false,                     -- 定时器
@@ -56,76 +55,62 @@ function _M:new(host)
     return t
 end
 
--- 将缓冲区数据写入文件
-local function writeFile(self, value)
-    local day = ngx.today()
-    local logPath = day
-    local filename = self.host .. ".log"
-
-    localFile.writeFile(logPath, filename, value)
+function _M.dropped(n, reason)
+    ngx.shared.nova_waf_count:incr('log_dropped', n, 0)
+    ngx.log(ngx.ERR, 'WAF log records dropped: ', n, ' reason: ', reason or 'unknown')
+    return false
 end
 
--- 刷新缓冲区，将缓冲区数据写入文件（buffer_data 为单 Worker 私有，先快照清空再写盘，避免重入与跨 Worker 误跳过）
-local function flushBuffer(self)
-    if self.buffered_size == 0 then
+local function flushBuffer(self, exiting)
+    for day,batch in pairs(self.batches) do
+        local ok, written = pcall(localFile.writeFile, day, self.host..'.log', concat(batch.lines))
+        if not ok or not written then
+            batch.failures = batch.failures + 1
+            ngx.log(ngx.ERR, 'WAF log flush failed for ', self.host, ' attempt ', batch.failures)
+            if exiting or batch.failures >= 3 then
+                _M.dropped(#batch.lines, 'write failed')
+            end
+        end
+        if (ok and written) or exiting or batch.failures >= 3 then
+            self.buffered_size = self.buffered_size - batch.bytes
+            self.batches[day] = nil
+        end
+    end
+end
+
+function _M.flushAll(exiting)
+    for _,logger in pairs(loggers_by_host) do flushBuffer(logger, exiting) end
+end
+
+local function schedule(self)
+    if self.timer or self.buffered_size == 0 then return end
+    local ok, err = timerat(self.flush_timeout, function(premature)
+        self.timer = false
+        flushBuffer(self, premature)
+        if not premature then schedule(self) end
+    end)
+    if not ok then
+        ngx.log(ngx.ERR, 'WAF log retry timer unavailable: ', err)
+        flushBuffer(self, true)
         return
     end
-
-    local buffer = concat(self.buffer_data, "", 1, self.buffer_index)
-    self.buffered_size = 0
-    self.buffer_index = 0
-    self.buffer_data = {}
-
-    writeFile(self, buffer)
+    self.timer = true
 end
 
--- 刷新当前 Worker 内所有 host 的剩余日志缓冲（供 Worker 退出时调用）
-function _M.flushAll()
-    for _, loggerInstance in pairs(loggers_by_host) do
-        flushBuffer(loggerInstance)
-    end
-end
-
--- 定时器回调函数，用于定期刷新缓冲区
-local function flushPeriod(premature, self)
-    flushBuffer(self)
-    self.timer = false
-end
-
--- 将消息写入缓冲区
-local function writeBuffer(self, msg, msg_len)
-    self.buffer_index = self.buffer_index + 1
-    self.buffer_data[self.buffer_index] = msg
-    self.buffered_size = self.buffered_size + msg_len
-end
-
--- 启动定时器
-local function startTimer(self)
-    if not self.timer then
-        local ok, err = timerat(self.flush_timeout, flushPeriod, self)
-        if not ok then
-            ngx.log(ngx.ERR, "failed to create the timer: ", err)
-            return
-        end
-        self.timer = true
-    end
-end
-
--- 记录日志
-function _M:log(msg)
+function _M:log(msg, day)
     msg = tostring(msg)
+    day = day or ngx.today()
     local limit = math.max(1024, math.min(65536, tonumber(WAF_CONFIG.log_message_limit) or 8192))
-    if #msg > limit then ngx.log(ngx.WARN, 'oversized WAF log record dropped'); return false end
-    local msg_len = #msg
-    local len = msg_len + self.buffered_size
-
-    writeBuffer(self, msg, msg_len)
-
-    if len >= self.flush_limit then
-        flushBuffer(self)
-    else
-        startTimer(self)
-    end
+    if #msg > limit then return _M.dropped(1,'oversized record') end
+    if self.buffered_size + #msg > 131072 then return _M.dropped(1,'buffer full') end
+    local batch = self.batches[day] or {lines={}, bytes=0, failures=0}
+    self.batches[day] = batch
+    batch.lines[#batch.lines+1] = msg
+    batch.bytes = batch.bytes + #msg
+    self.buffered_size = self.buffered_size + #msg
+    if self.buffered_size >= self.flush_limit and batch.failures == 0 then flushBuffer(self) end
+    schedule(self)
+    return true
 end
 
 return _M

@@ -135,11 +135,22 @@ def main():
             assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
             print('[PASS] 390px 移动端布局无横向溢出')
 
+            # The browser initially queries today's date, before we select the fixture clock's day.
+            today = page.evaluate('getTodayString()')
+            browser_logs = fixture.path / 'logs' / today
+            browser_logs.mkdir(exist_ok=True)
+            (browser_logs / '.keep').touch()
             day = vm.eval('ngx.today()')
             folder = fixture.path / 'logs' / day
             folder.mkdir(exist_ok=True)
             event = vm.eval('py_encode(logs[#logs])')
-            (folder / 'app.example.log').write_text(event + '\n', encoding='utf-8')
+            vm.execute('''
+                method='POST';headers={['content-type']='application/json'}
+                raw_body=string.rep('[',17)..'1'..string.rep(']',17)
+                assert(request('1.1.1.1','/orders')==413)
+            ''')
+            capacity = vm.eval('py_encode(logs[#logs])')
+            (folder / 'app.example.log').write_text(event + '\n' + capacity + '\n', encoding='utf-8')
             page.set_viewport_size({'width': 1440, 'height': 1100})
             page.get_by_role('link', name='安全事件', exact=True).click()
             page.get_by_label('日期', exact=True).fill(day)
@@ -152,6 +163,11 @@ def main():
             expect(page.get_by_role('button', name='一键加黑', exact=True)).to_have_count(0)
             page.keyboard.press('Escape')
             print('[PASS] 独立区域事件查询、403处置、策略详情和禁止一键加黑')
+            page.locator('select').filter(has=page.locator('option[value="capacity"]')).select_option('capacity')
+            expect(page.get_by_role('cell', name='检查容量限制')).to_contain_text('JSON complexity limit exceeded')
+            expect(page.get_by_role('cell', name='413 超限拒绝', exact=True)).to_be_visible()
+            expect(page.get_by_role('button', name='加黑', exact=True)).to_have_count(0)
+            print('[PASS] 容量限制独立查询，显示 413 且不提供加黑操作')
 
             vm.execute("lookup_failure='error'")
             page.get_by_role('link', name='系统设置', exact=True).click()
@@ -242,6 +258,21 @@ def main():
                 expect(page.locator('.mobile-bar small')).to_have_text('API 连接正常')
                 page.set_viewport_size({'width': 1440, 'height': 1100})
                 print(f'[PASS] 旧 {old_result} 响应晚于重载后的新响应，不覆盖最新策略、版本、错误或连接状态')
+            assert not failures, failures
+            # An independent editor saves after this client read the file.
+            page.get_by_role('button', name='高级配置', exact=True).click()
+            draft = source.input_value() + '\ncc_seconds=44\n'
+            source.fill(draft)
+            target = fixture.path / 'conf.d/waf.conf'
+            newer = target.read_text(encoding='utf-8') + '\ncc_limit=456\n'
+            target.write_text(newer, encoding='utf-8')
+            page.get_by_role('button', name='预览并保存', exact=True).click()
+            dialog.get_by_role('button', name='确认保存', exact=True).click()
+            conflict = page.get_by_role('textbox', name='保存冲突：waf.conf', exact=True)
+            expect(conflict).to_have_value(re.compile(r'草稿已保留[\s\S]+cc_limit=456'))
+            expect(source).to_have_value(draft)
+            assert target.read_text(encoding='utf-8') == newer
+            print('[PASS] 并发编辑返回冲突、展示差异并保留草稿和更新后的文件')
             assert not failures, failures
             context.close()
             browser.close()
