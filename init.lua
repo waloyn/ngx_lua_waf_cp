@@ -102,7 +102,9 @@ local function validate_config_table(config)
     if config.challenge_secret and config.challenge_secret ~= '' and #config.challenge_secret < 32 then
         return false, 'challenge_secret must contain at least 32 bytes'
     end
-    return true
+    local policy, err = require('geo').compile(config)
+    if not policy then return false, err end
+    return true, nil, policy
 end
 
 -- 加载配置文件
@@ -116,8 +118,14 @@ function load_config()
     f:close()
     local config, err = parse_config_text(content)
     if not config then error(err) end
-    local ok, verr = validate_config_table(config)
+    local ok, verr, policy = validate_config_table(config)
     if not ok then error(verr) end
+    if policy.mode ~= 'off' and config.mode ~= 'off' then
+        local ready, reason = require('ip').geoReady(true)
+        if not ready then error('GeoIP preflight failed: ' .. tostring(reason)) end
+    end
+    policy.version = ngx.shared.nova_waf:get('__waf_config_version') or 0
+    config._geo_policy = policy
     WAF_CONFIG = config
 end
 
@@ -407,6 +415,7 @@ function notify_config_changed()
     local version, err = ngx.shared.nova_waf:incr(CONFIG_VERSION_KEY, 1, 0)
     if not version then return false, err end
     CONFIG_VERSION = version
+    WAF_CONFIG._geo_policy.version = version
     return true
 end
 
@@ -414,7 +423,9 @@ function ensure_config_fresh()
     local version = ngx.shared.nova_waf:get(CONFIG_VERSION_KEY)
     if version == nil or version == CONFIG_VERSION then return end
     local ok, err = reload_waf_transaction()
-    if ok then CONFIG_VERSION = version
+    if ok then
+        CONFIG_VERSION = version
+        WAF_CONFIG._geo_policy.version = version
     else ngx.log(ngx.ERR, 'configuration reload failed, old state retained: ', err) end
 end
 

@@ -107,7 +107,7 @@
 #### CC攻击防护
 - 基于时间窗口的访问频率限制
 - 可配置访问次数和时间窗口
-- 默认: 60秒内100次请求
+- 随附配置：30 秒内 100 次请求；使用固定窗口，窗口内请求不会刷新到期时间
 
 #### 人机挑战（行为特征检测 + 多级验证）
 - **行为特征检测**（`utils/behavior.lua`）：对导航请求做轻量指纹评分，命中项包括：
@@ -119,12 +119,14 @@
 - **微信/企微小程序兼容**：匹配宿主 UA、HTTPS 官方 Referer、非空 AppID 与 Accept-Encoding，且无 Fetch Metadata 的请求不参与行为评分；不强制要求 Accept / Accept-Language。此头部组合不是身份认证，CC 限流及攻击规则检测仍生效。
 - **四级挑战**：`js`（哈希工作量证明）、`redirect`（5 秒等待跳转）、`slider`（滑块对齐缺口）、`captcha`（内置 5x7 点阵 SVG 字符验证码，非文本节点）
 - **auto 模式**：按同一 IP 的触发次数自动逐级升级，默认顺序 `js → redirect → slider → captcha`
-- **通行凭据**：验证通过后签发绑定客户端 IP 的签名 Cookie（`nova_waf_pass`），在 `cc_challenge_ttl` 内跳过 CC 与行为检测；`cc_challenge_ttl = 0` 时不签发 Cookie、不接受已有通行凭据；已通过者使用放大 `cc_passed_factor` 倍的独立限流阈值，防止解一次题后无限刷
+- **通行凭据**：验证通过后按配置签发绑定客户端 IP 的签名 Cookie（`nova_waf_pass`），在 `cc_challenge_ttl` 内跳过行为检测，但不跳过 CC。GET/HEAD 使用放大 `cc_passed_factor` 倍的独立固定窗口，其他方法使用基础限额的独立窗口；`cc_challenge_ttl = 0` 时不签发 Cookie、不接受已有通行凭据。名单、区域、大小和内容规则仍然生效
 - **防滥用**：挑战校验数据只存共享字典（滑块目标位置仅用于渲染缺口，页面不包含服务端答案文本）；同一 IP+UA 复用未过期挑战；单 IP 下发频率上限；失败次数达阈值后临时封禁
-- **降级语义**：非导航请求（接口、静态资源）仍返回原有 429，不注入 HTML；`cc_challenge = "off"` 时完全回退到旧行为
+- **挑战响应**：下发挑战页返回 403；CC 超限且非导航、挑战关闭或下发失败时返回 429。行为判定需要挑战但非导航或下发失败时返回 403。静态资源不接受行为评分或 HTML 挑战，仍受名单、区域、CC 和内容规则约束
 - **开放重定向防护**：验证后的跳转目标仅接受本站相对路径
 
 验证端点（由 WAF 在 access 阶段直接处理，无需修改 nginx 配置）：`POST /_waf_challenge/verify`
+
+验证请求是独立分支，不继续执行原业务请求。验证成功后返回 **303**，浏览器重新请求本站原地址，再从头经过 WAF；不会重放原 POST 正文。失败重试返回新的挑战页，达到失败上限临时封禁。完整闭环见下方[请求处理流程](#请求处理流程)。
 
 ### 2. 访问控制
 
@@ -134,6 +136,28 @@
 - **动态封禁**: 基于攻击行为自动封禁
 - **CIDR支持**: 支持IP段配置 (如 192.168.1.0/24)
 - **热更新**: 通过管理后台保存黑/白名单后立即生效,无需重载 nginx
+
+#### 国家/地区访问控制
+
+在管理后台“系统设置 → 区域控制”中选择国家/地区，保存后重载配置：
+
+```ini
+geo_policy = "off"           # off：关闭；deny：拒绝列表；allow：仅允许列表
+geo_countries = "CN,US"      # ISO 3166-1 两位代码，忽略大小写并去重
+geo_unknown_action = "allow" # 数据库正常但无国家记录：allow / deny
+geo_private_action = "allow" # 私网来源：allow / deny
+```
+
+- 默认关闭；启用时地区列表不能为空。不支持省市级策略，IP 归属地也不代表用户身份或实际所在地。
+- 普通请求在 IP 黑名单/动态封禁之后、CC/行为/内容检测之前检查。区域拒绝立即返回 **403，monitor 模式也不放行**；区域允许仅表示继续检测。WAF `off` 和 IP 白名单仍完全放行。
+- 人机挑战通行 Cookie 不豁免区域策略；验证提交端点也检查区域，区域拒绝不下发挑战、不累计攻击评分、不自动封禁 IP。
+- 客户端 IP 沿用可信代理/CDN 解析，不接受客户端提交的国家/地区头。
+- 需要 `lua-resty-maxminddb`、其原生 `libmaxminddb` 依赖及 `conf.d/GeoLite2-Country.mmdb`。启用时预检失败会拒绝加载；后台重载失败保留旧策略。运行中查询异常直接 403，不按“无记录”放行。状态接口 `GET /api/geo-status` 需登录，仅反映处理该请求的工作进程。
+- 配置通过共享版本号通知各 worker 在后续请求刷新，不是所有 worker 同时切换；失败 worker 保留旧状态并记录错误。更换数据库或 Lua 代码后须由运维重载 Nginx。
+- “安全事件 → 区域访问控制”提供独立日志，记录国家代码、策略、原因和版本，不采集正文或查询串，不提供一键加黑。日志按 IP/原因节流；实际区域拒绝数不节流，纳入实际阻断但不纳入攻击、CC 或攻击源统计。关闭 `statistics` 时仍拦截并记录日志，但不累计计数。
+
+定向回归：`python tools/test_geo.py`；读取实际数据库的附加检查：`python tools/test_geo.py --real-db`（需 Python `maxminddb`）。离线回归需要现有测试依赖 `lupa`，不是原生 OpenResty 验证。
+后台联合回归：`python -B tools/test_geo_ui.py`（需 Playwright 和已安装的 Edge；可用 `--browser` 指定其他已安装浏览器）。测试使用临时配置、真实页面和 Lua API 业务代码，ngx/MMDB 为隔离适配，不接触运行中的业务服务。
 
 #### 域名管理
 - 不再允许客户端 Host 触发 WAF 豁免；`whitehost` 仅保留旧管理接口兼容，不影响防护。
@@ -149,9 +173,9 @@
 ### 3. 工作模式
 
 ```
-monitor     # 监控模式 - 仅记录攻击日志，不拦截请求
-protection  # 防护模式 - 检测并拦截攻击请求
-off         # 关闭模式 - WAF完全关闭
+monitor     # 评分规则、黑名单、CC、行为只监控；区域拒绝仍直接403
+protection  # 执行名单、区域、CC、行为、大小和内容规则处置
+off         # 普通业务请求跳过防护；统计开关和Nginx自身限制仍独立生效
 ```
 
 ### 4. 置信度评分系统
@@ -185,56 +209,101 @@ block_timeout = 600       # IP封禁时长(秒)
 
 ## 请求处理流程
 
+初始化发生在启动或运维重载时，不是每个请求执行；worker 退出清理也不是每次响应的后续步骤。普通业务入口为 `waf.lua` 的 `Waf:process()`，验证端点由 `utils/challenge.lua` 独立处理。
+
+```mermaid
+flowchart TD
+    START[启动或运维重载 Nginx] --> INIT[加载并校验配置、名单和规则；启用区域时预检 GeoIP]
+    INIT --> READY[配置有效，worker 提供服务]
+    INIT -->|加载失败| FAIL[拒绝新配置加载]
+    READY --> REQ[收到请求：Nginx 自身协议与大小限制仍生效]
+    REQ --> ENTRY{管理后台入口?}
+    ENTRY -->|是| ADMIN[独立管理路由：登录限流、会话、写操作 CSRF]
+    ENTRY -->|否| CTX[刷新配置和名单；提取可信客户端 IP，构建上下文]
+    CTX --> VERIFY{路径为挑战验证端点?}
+
+    VERIFY -->|否| COUNT[累计普通请求统计]
+    COUNT --> BYPASS{WAF off 或 IP 白名单?}
+    BYPASS -->|是| BUSINESS[继续业务处理或反向代理]
+    BYPASS -->|否| LIST[检查 IP 黑名单与动态封禁]
+    LIST -->|protection 命中| DENY[403，结束本次请求]
+    LIST -->|未拒绝；monitor 只告警| REGION{区域策略允许或关闭?}
+    REGION -->|拒绝，含 monitor| DENY
+    REGION -->|是| PASS[校验挑战通行 Cookie]
+    PASS --> CC{按通行状态使用相应 CC 窗口，是否超限?}
+    CC -->|超限且 monitor| CCMON[节流记录 CC 事件]
+    CCMON --> SIZE[请求大小预检查]
+    CC -->|超限且 protection| CCACT{无有效通行凭据且可下发导航挑战?}
+    CCACT -->|是| PAGE[返回 403 挑战页，结束本次业务请求]
+    CCACT -->|否或下发失败| RATE[429；累计独立违规窗口，必要时临时封禁]
+    CC -->|未超限| BEHAVIOR{无有效通行凭据且行为判定命中?}
+    BEHAVIOR -->|否| SIZE
+    BEHAVIOR -->|是且 monitor| BEHMON[节流记录行为事件]
+    BEHMON --> SIZE
+    BEHAVIOR -->|protection 直接阻断| DENY
+    BEHAVIOR -->|protection 需要挑战| BEHCHAL{导航请求且挑战下发成功?}
+    BEHCHAL -->|是| PAGE
+    BEHCHAL -->|否| DENY
+    SIZE -->|protection 超限| DENY
+    SIZE -->|未拒绝| SCAN[受限读取正文；URI、请求头和正文归一化；JSON、表单与文件分流扫描]
+    SCAN -->|protection 读取或单文件扫描超限| LARGE[413，结束本次请求]
+    SCAN --> RESULT[评分命中、观察项或解析异常：按规则及模式处置]
+    RESULT -->|protection 达阻断条件或正则执行异常| DENY
+    RESULT -->|未拒绝| AUDIT[记录命中或按需审计；monitor 解析失败可停止扫描但不阻断]
+    AUDIT --> BUSINESS
+
+    PAGE -->|客户端提交答案，发起新请求| REQ
+    VERIFY -->|是| VREGION{WAF off、IP 白名单或区域允许?}
+    VREGION -->|否| DENY
+    VREGION -->|是| VMODE{protection 模式?}
+    VMODE -->|否| NOTFOUND[404，结束验证请求]
+    VMODE -->|是| VCHECK[检查 POST、提交频率、正文上限、动态封禁、挑战 ID 与绑定 IP]
+    VCHECK -->|无效| VERROR[返回 405、429 或 403；本次验证结束]
+    VCHECK -->|有效| ANSWER{消费挑战 ID，答案正确?}
+    ANSWER -->|错误且达到失败上限| BAN[临时封禁，返回 403]
+    ANSWER -->|错误且未达上限| RETRY{重新下发同类型挑战成功?}
+    RETRY -->|是| PAGE
+    RETRY -->|否| DENY
+    ANSWER -->|正确| SUCCESS[清理失败和短期行为状态；按 TTL 配置签发通行 Cookie]
+    SUCCESS --> REDIRECT[303 跳转到本站原地址；本次验证结束]
+    REDIRECT -->|浏览器发起新的 GET，从头检查| REQ
+
+    ADMIN --> RESPONSE[响应头阶段：header.lua 统计实际 HTTP 状态码]
+    BUSINESS --> RESPONSE
+    DENY --> RESPONSE
+    RATE --> RESPONSE
+    LARGE --> RESPONSE
+    PAGE --> RESPONSE
+    NOTFOUND --> RESPONSE
+    VERROR --> RESPONSE
+    BAN --> RESPONSE
+    REDIRECT --> RESPONSE
+    READY -. worker 退出事件 .-> EXIT[exit.lua 冲刷日志、保存统计快照；不清空共享小时计数]
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                      Nginx 请求到达                          │
-└─────────────────────┬───────────────────────────────────────┘
-                      │
-                      ▼
-┌─────────────────────────────────────────────────────────────┐
-│  init_by_lua_file (init.lua)                                │
-│  - 加载配置文件 (waf.conf)                                   │
-│  - 加载IP黑白名单                                            │
-│  - 加载兼容名单（Host 不再豁免检测）                          │
-│  - 加载攻击检测规则                                          │
-└─────────────────────┬───────────────────────────────────────┘
-                      │
-                      ▼
-┌─────────────────────────────────────────────────────────────┐
-│  access_by_lua_file (waf.lua)                               │
-│                                                             │
-│  1. 检查WAF模式 (off/monitor/protection)                     │
-│  2. 检查IP白名单 → 放行                                      │
-│  3. Host 不作为可信凭据，不豁免检测                            │
-│  4. 检查IP黑名单 → 拦截                                       │
-│  5. 检查IP是否被封禁 → 拦截                                   │
-│  6. 检查CC攻击 → 挑战/拦截                                   │
-│     - 人机挑战关闭或非导航请求 → 429                          │
-│     - 导航请求 → JS/5秒跳转/滑块/验证码                       │
-│  7. 行为特征评分 → 挑战/拦截（导航请求）                      │
-│  8. 检查请求体大小 → 拦截                                     │
-│  9. 规则匹配检测:                                            │
-│     - URL解码 (多层解码防绕过)                                │
-│     - URI检测                                                │
-│     - Header检测                                             │
-│     - Body检测                                               │
-│     - Cookie检测                                             │
-│ 10. 匹配到攻击 → 记录日志 + 拦截/放行                          │
-└─────────────────────┬───────────────────────────────────────┘
-                      │
-                      ▼
-┌─────────────────────────────────────────────────────────────┐
-│  header_filter_by_lua_file (header.lua)                     │
-│  - 统计响应状态码                                            │
-└─────────────────────┬───────────────────────────────────────┘
-                      │
-                      ▼
-┌─────────────────────────────────────────────────────────────┐
-│  exit_worker_by_lua_file (exit.lua)                         │
-│  - 保存统计数据到磁盘                                        │
-│  - 清理缓存                                                  │
-└─────────────────────────────────────────────────────────────┘
-```
+
+### 模式与短路边界
+
+- 图中的“继续业务”表示 WAF 放行，由 Nginx 后续内容处理器或上游服务生成响应。
+- **区域拒绝是 monitor 的明确例外**；普通规则、黑名单、动态封禁、CC 和行为判定在 monitor 中不阻断。WAF 关闭不取消 Nginx 自身的协议、正文和访问限制。
+- 验证端点先执行适用的区域检查，再判断模式；因此 monitor 下区域拒绝为 403，区域允许为 404。off 下该端点也为 404，不进入业务处理。IP 白名单只豁免验证入口的区域检查，不能代替答案验证。
+- 验证请求不进入普通 CC、行为和内容规则链；验证器有独立提交限流和 4 KiB 正文上限。普通验证请求不计入业务请求数；被区域拒绝的验证请求会累计请求数与区域拒绝数。
+- 通行凭据不重置 CC 窗口或挑战升级历史；已通过挑战仍超出相应 CC 限额时直接 429。`cc_challenge_ttl = 0` 时验证成功仍可 303 回跳，但不获得 Cookie 豁免。
+- 大小限制的状态码由层级决定：Nginx 自身可返回 413，WAF 请求大小预检查为 403，实际正文读取／单文件扫描超限为 413。monitor 无法绕过 Nginx 自身限制。
+- 区域拒绝不读取正文、不累计攻击分。CC／行为事件的日志及攻击统计可节流；区域实际拒绝数不受日志节流影响。响应状态码统计与业务请求／阻断统计是不同口径。
+- 普通请求通过后，才可能执行上游业务；验证成功只是要求浏览器重发请求，不代表原地址已被 WAF 放行。
+
+### 配置与后台生命周期
+
+管理后台在示例配置中单独监听本机端口并豁免业务 access 检测，防止保存配置时自锁，但管理 API 仍执行认证和 CSRF 校验。
+
+| 变更 | 生效方式 |
+|---|---|
+| IP 黑白名单及旧 Host 名单 | 保存后广播名单版本，各 worker 后续请求刷新；Host 名单不豁免防护 |
+| `waf.conf` 和 `rules/*.lua` 规则数据 | 保存后调用重载配置接口，事务加载并广播；失败保留旧状态 |
+| Lua 源码、Nginx 配置、MMDB 数据库 | 运维执行 Nginx 配置检查和重载，不由后台配置重载替代 |
+| 后台 HTML、JS、CSS | 刷新浏览器加载，无需重载 Nginx |
+
+配置切换不是所有 worker 同时完成；刷新失败的 worker 保留旧状态，并在后续请求重试。
 
 ## 核心机制详解
 
@@ -400,10 +469,10 @@ session:{id}        # 带类型的用户和CSRF单记录（管理后台）
 ## 管理后台
 
 ### 安全机制
-- **会话 ID**: `md5(ngx.now() + remote_addr + worker.pid + randomHex(16))`,存 `sessions` shared dict
+- **会话 ID**: 由安全随机源生成，用户与 CSRF Token 以带类型的单条记录存入 `sessions` 共享字典；无有效密码哈希时禁止登录
 - **Cookie 属性**: `HttpOnly; SameSite=Strict`,HTTPS 时动态附加 `Secure`
 - **CSRF Token**: 登录响应 `data.csrf_token`,POST/PUT/DELETE 必须携带 `X-CSRF-Token` header(`/api/login` 豁免)
-- **随机种子**: `init.lua` 中 `math.randomseed(ngx.now() * 1000 + ngx.worker.pid())`,每 worker 独立
+- **后台边界**: 默认仅监听本机，管理请求不经过业务 WAF；会话令牌及挑战签名密钥不使用 `math.random` 生成
 
 ### API接口 (端口9520)
 
@@ -415,6 +484,7 @@ session:{id}        # 带类型的用户和CSRF单记录（管理后台）
 - `GET /api/stats` - 获取统计数据
 - `GET /api/stats/attack_distribution` - 攻击分布
 - `GET /api/stats/request_trend` - 请求趋势
+- `GET /api/geo-status` - 当前工作进程的 GeoIP 可用性、区域策略版本及合法国家代码
 
 #### 配置管理
 - `POST /api/reload-config` - 广播重载 `waf.conf`、`rules/*.lua` 数据与名单（规则与 `waf.conf` 变更需调用；名单变更无需调用）。该接口不会加载新的 Lua 源码：修改 `waf.lua`、`utils/*.lua`、`init.lua`、`header.lua`、`exit.lua` 或 Nginx 配置后仍需执行 `nginx -s reload`/重启
@@ -433,7 +503,7 @@ session:{id}        # 带类型的用户和CSRF单记录（管理后台）
 - `PUT /api/rules/{file}` - 更新规则/开关规则
 
 #### 日志查询
-- `GET /api/logs?host=&date=&limit=&kind=all` - 在日志读取预算内先按类别过滤，再返回最新记录。`kind` 可选 `all`、`suspicious`、`business`、`audit`（全部审计）、`behavior`、`attack`（攻击与其他检测）
+- `GET /api/logs?host=&date=&limit=&kind=all` - 在日志读取预算内先按类别过滤，再返回最新记录。`kind` 可选 `all`、`suspicious`、`business`、`audit`（全部审计）、`region`（区域访问控制）、`behavior`、`attack`（攻击与其他检测）
 
 #### 文件操作
 - `GET /api/read-file?file=` - 读取文件

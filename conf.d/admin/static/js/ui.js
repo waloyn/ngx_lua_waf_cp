@@ -94,7 +94,7 @@ const EventTable = {
                     <td><div class="clip path" :title="event.request_uri || event.url">{{ event.http_method || event.method }} {{ event.request_uri || event.url || '—' }}</div></td>
                     <td><span class="badge" :class="disposition(event).cls">{{ disposition(event).label }}</span></td>
                     <td><button class="btn" @click="$emit('view', event)">详情</button>
-                        <button v-if="canBlock && event.ip && !audit(event)" class="btn danger-text" :disabled="busy || blocking[event.ip] || event.is_blocked"
+                        <button v-if="canBlock && event.ip && !audit(event) && event.event_kind !== 'region' && event.attack_type !== 'Region Control'" class="btn danger-text" :disabled="busy || blocking[event.ip] || event.is_blocked"
                             @click="$emit('block', event)">{{ event.is_blocked ? '已加黑' : '加黑' }}</button></td>
                 </tr>
             </tbody>

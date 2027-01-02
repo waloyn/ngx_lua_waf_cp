@@ -111,6 +111,10 @@ local function logLines(file, budget)
     end, #data
 end
 
+local function isRegion(item)
+    return item.event_kind == 'region' or item.attack_type == 'Region Control'
+end
+
 local function isAudit(item)
     return item.audit_only == true or item.attack_type == 'Request Audited'
 end
@@ -154,7 +158,7 @@ local function scanPeriodLogs(dates, filter_hour, baseLogsPath)
                             if #log_records >= 10000 then budget = 0;break end
                             local item = cjson.decode(line)
                             if type(item) == 'table' and type(item.attack_type) == 'string'
-                                and not isAudit(item) then
+                                and not isAudit(item) and not isRegion(item) then
                                 local req_time = item.request_time or ""
                                 local h = tonumber(req_time:match("%s(%d%d):")) or 0
                                 if not filter_hour or h == filter_hour then
@@ -284,7 +288,7 @@ local function mergeStatKey(stats, ip_counts, attacker_ip_counts, vuln_ip_counts
         return
     end
 
-    if sub_key == "suspicious_requests" or sub_key == "rule_hits" then
+    if sub_key == "suspicious_requests" or sub_key == "rule_hits" or sub_key == 'geo_denied_requests' then
         stats[sub_key] = stats[sub_key] + val
         return
     end
@@ -491,12 +495,12 @@ local function finalizeStats(stats, ip_counts, attacker_ip_counts, vuln_ip_count
     if stats.vuln_requests == 0 and stats.cc_requests == 0 and stats.blocked_requests > 0 then
         local cc_attacks = stats.attack_types["cc"] or 0
         stats.cc_requests = cc_attacks
-        stats.vuln_requests = math.max(0, stats.blocked_requests - cc_attacks)
+        stats.vuln_requests = math.max(0, stats.blocked_requests - stats.geo_denied_requests - cc_attacks)
     end
 
     local total_detected_attacks = stats.vuln_requests + stats.cc_requests
     if total_detected_attacks == 0 then
-        total_detected_attacks = stats.blocked_requests
+        total_detected_attacks = math.max(0, stats.blocked_requests - stats.geo_denied_requests)
     end
 
     -- Detection, challenge and denial are different events. Never invent blocked requests.
@@ -688,7 +692,7 @@ local function finalizeStats(stats, ip_counts, attacker_ip_counts, vuln_ip_count
     stats.security_summary = {
         domain_count = stats.domain_count,
         time_period = period_label,
-        total_attacks = stats.blocked_requests,
+        total_attacks = total_detected_attacks,
         last_attack_time = (log_res and log_res.last_attack and log_res.last_attack.time) or "-",
         duration = "实时持续监控中",
         vuln_ip_count = stats.vuln_ips_count,
@@ -716,6 +720,14 @@ local function finalizeStats(stats, ip_counts, attacker_ip_counts, vuln_ip_count
     return stats
 end
 
+-- 仅返回区域能力状态与公开国家代码，不暴露配置原文或本地路径。
+function _M.getGeoStatus()
+    local ready, err = ipUtil.geoReady(true)
+    local policy = WAF_CONFIG._geo_policy
+    return { ready = ready, error = err, country_codes = require('geo').codes,
+        active_policy = policy and policy.mode or 'off', version = policy and policy.version or 0 }
+end
+
 -- 获取统计数据（默认：今日；支持快捷筛选项：hour / day / week / month / process）
 function _M.getStats(period)
     local countCache = require("cache"):new("nova_waf_count")
@@ -740,6 +752,7 @@ function _M.getStats(period)
         suspicious_requests = 0,
         rule_hits = 0,
         blocked_requests = 0,
+        geo_denied_requests = 0,
         vuln_requests = 0,
         cc_requests = 0,
         behavior_requests = 0,
@@ -1094,14 +1107,21 @@ function _M.saveFile(fileName, content)
         ["waf.conf"] = true
     }
 
-    if not allowedFiles[fileName] or type(content) ~= "string" then
-        return false
-    end
+    if not allowedFiles[fileName] then return false, '不允许保存此文件', 403 end
+    if type(content) ~= 'string' then return false, '文件内容必须为文本', 400 end
     if fileName == 'waf.conf' and validate_config_content then
         local valid, err = validate_config_content(content)
         if not valid then
-            ngx.log(ngx.WARN, "Rejected invalid waf.conf save: ", tostring(err))
-            return false
+            local messages = {
+                ['Invalid geo_policy'] = 'geo_policy 必须为 off、deny 或 allow',
+                ['Invalid geo_unknown_action'] = 'geo_unknown_action 必须为 allow 或 deny',
+                ['Invalid geo_private_action'] = 'geo_private_action 必须为 allow 或 deny',
+                ['Invalid country code in geo_countries'] = 'geo_countries 包含无效的国家/地区代码',
+                ['geo_countries exceeds 1024 bytes'] = 'geo_countries 不能超过 1024 字节',
+                ['geo_countries must not be empty when enabled'] = '启用区域策略时 geo_countries 不能为空',
+            }
+            -- 解析错误可能包含配置原文，不能直接回显或写入日志。
+            return false, messages[err] or '配置校验失败，请检查配置语法和字段取值', 400
         end
     end
 
@@ -1116,6 +1136,7 @@ end
 local auditLabels = { suspicious = '可疑访问', business = '业务写入' }
 local function matchesLogKind(item, kind)
     if not kind or kind == 'all' then return true end
+    if isRegion(item) then return kind == 'region' end
     if isAudit(item) then
         return kind == 'audit' or (auditLabels[kind] and item.audit_kind == kind)
     end
@@ -1171,10 +1192,13 @@ function _M.getLogs(host, date, limit, kind)
                         if not logData.host and not (type(logData.headers) == 'table' and logData.headers.host) then
                             logData.host = logFilePath:match('([^/]+)%.log$')
                         end
-                        if logData.ip then
+                        if logData.ip and not logData.ip_location then
                             logData.ip_location = ipUtil.getIPLocation(logData.ip)
                         end
-                        if isAudit(logData) then
+                        if isRegion(logData) then
+                            logData.category_name = '区域访问控制'
+                            logData.is_attack = false
+                        elseif isAudit(logData) then
                             logData.category_name = auditLabels[logData.audit_kind] or '审计留档'
                             logData.is_attack = false
                         elseif countMod and countMod.classifyAttack and logData.attack_type then

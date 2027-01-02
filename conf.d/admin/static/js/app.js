@@ -158,6 +158,7 @@ const app = createApp({
                 suspiciousRequests: 0,
                 ruleHits: 0,
                 blockedRequests: 0,
+                geoDeniedRequests: 0,
                 vulnRequests: 0,
                 ccRequests: 0,
                 attackIpsCount: 0,
@@ -229,6 +230,10 @@ const app = createApp({
             // Settings data
             configContent: '',
             savedConfigContent: '',
+            geoStatus: null,
+            geoCountryCodes: null,
+            geoError: '',
+            geoStatusRequest: 0,
 
             // Palette tokens
             chartColors: [
@@ -381,7 +386,7 @@ const app = createApp({
             const kw = this.logKeyword.toLowerCase();
             if (!kw) return this.logs;
             return this.logs.filter(log => {
-                const haystack = [log.ip, log.ip_location, log.host || log.headers?.host, log.attack_type, log.category_name, log.audit_reason, log.request_uri, log.http_method].join(' ');
+                const haystack = [log.ip, log.ip_location, log.host || log.headers?.host, log.attack_type, log.category_name, log.audit_reason, log.geo?.reason, log.geo?.country_code, log.request_uri, log.http_method].join(' ');
                 return haystack.toLowerCase().includes(kw);
             });
         },
@@ -395,6 +400,7 @@ const app = createApp({
                 ip: obj.ip || raw.ip || '-',
                 location: obj.location || raw.ip_location || '未知',
                 audit: this.isAuditLog(raw),
+                region: this.isRegionLog(raw) ? raw.geo : null,
                 reason: raw.audit_reason,
                 rule: raw.rule_match,
                 hits: raw.rule_hits,
@@ -575,7 +581,7 @@ const app = createApp({
         },
 
         // --- Unified API Client ---
-        async apiRequest(url, options = {}, silent = false) {
+        async apiRequest(url, options = {}, silent = false, isCurrent) {
             try {
                 if (!silent) this.startLoadingIndicator();
                 const headers = {
@@ -594,12 +600,14 @@ const app = createApp({
                     headers: headers
                 });
 
+                if (isCurrent && !isCurrent()) return null;
                 if (response.status === 401) {
                     sessionStorage.removeItem('csrf_token');
                     window.location.href = 'login.html';
                     return null;
                 }
                 const envelope = await response.json();
+                if (isCurrent && !isCurrent()) return null;
                 const data = envelope?.data;
                 this.apiHealthy = response.status < 500 && envelope?.code === response.status && data != null;
                 if (!response.ok || envelope?.code !== 200 || data == null) {
@@ -611,6 +619,7 @@ const app = createApp({
                 }
                 return data;
             } catch (error) {
+                if (isCurrent && !isCurrent()) return null;
                 if (error.name === 'AbortError' || options.signal?.aborted) throw error;
                 if (error instanceof TypeError || error instanceof SyntaxError) this.apiHealthy = false;
                 if (error instanceof SyntaxError) error = new Error('接口未返回有效 JSON');
@@ -633,8 +642,11 @@ const app = createApp({
             const date = new Date(dateStr);
             return isNaN(date.getTime()) ? dateStr : date.toLocaleString('zh-CN');
         },
+        isRegionLog(log) {
+            return Boolean(log && (log.event_kind === 'region' || log.attack_type === 'Region Control'));
+        },
         isAuditLog(log) {
-            return Boolean(log && (log.audit_only === true || log.action === 'audit' || log.is_attack === false || log.attack_type === 'Request Audited'));
+            return Boolean(log && !this.isRegionLog(log) && (log.audit_only === true || log.action === 'audit' || log.is_attack === false || log.attack_type === 'Request Audited'));
         },
         getAttackDisposition(attack) {
             const raw = (attack.raw && typeof attack.raw === 'object') ? attack.raw : attack;
@@ -757,7 +769,7 @@ const app = createApp({
                     await this.loadLogs();
                     break;
                 case 'settings':
-                    await this.loadFile('waf.conf');
+                    await Promise.all([this.loadFile('waf.conf'), this.loadGeoStatus()]);
                     break;
             }
         },
@@ -807,6 +819,7 @@ const app = createApp({
                 this.dashboardStats.ccRequests = ccReq;
 
                 const chal = (stats.challenge && typeof stats.challenge === 'object') ? stats.challenge : {};
+                this.dashboardStats.geoDeniedRequests = Number(stats.geo_denied_requests) || 0;
                 this.dashboardStats.challengeStats = {
                     issued: Number(chal.issued ?? stats.challenge_issued ?? 0) || 0,
                     passed: Number(chal.passed ?? stats.challenge_passed ?? 0) || 0,
@@ -1440,7 +1453,7 @@ const app = createApp({
         },
         async addIpToBlacklist(ipItem) {
             const ip = (typeof ipItem === 'string' ? ipItem : ipItem?.ip || '').trim();
-            if (!ip || this.writing || this.isAuditLog(ipItem)) return;
+            if (!ip || this.writing || this.isAuditLog(ipItem) || this.isRegionLog(ipItem)) return;
 
             const confirmed = await this.openConfirm({
                 title: '加入 IP 黑名单',
@@ -1559,6 +1572,7 @@ const app = createApp({
                 sessionStorage.removeItem('waf_pending_config');
                 this.setPendingReload(false);
                 this.showToast('配置已重载并广播至各工作进程', 'success');
+                await this.loadGeoStatus();
             } catch (error) {
                 this.showToast(`重载失败：${error.message}`, 'error');
                 return;
@@ -1569,6 +1583,24 @@ const app = createApp({
             if (this.currentPage === 'dashboard') await this.loadDashboardData();
         },
 
+        async loadGeoStatus() {
+            const request = ++this.geoStatusRequest;
+            this.geoError = '';
+            try {
+                const data = await this.apiRequest('/api/geo-status', {}, true, () => this.geoStatusRequest === request);
+                if (this.geoStatusRequest !== request || data === null) return;
+                if (typeof data.ready !== 'boolean' || !Array.isArray(data.country_codes)
+                    || !data.country_codes.every(code => typeof code === 'string' && /^[A-Z]{2}$/.test(code))) {
+                    throw new Error('区域状态格式错误');
+                }
+                this.geoCountryCodes = data.country_codes;
+                this.geoStatus = data;
+            } catch (error) {
+                if (this.geoStatusRequest !== request) return;
+                this.geoStatus = null;
+                this.geoError = error.message;
+            }
+        },
         // 各文件独立读取；只有本轮成功返回的内容可以成为保存基线。
         async loadFile(file) {
             const request = (this.fileRequests[file] || 0) + 1;

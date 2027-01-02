@@ -430,6 +430,37 @@ local function encodeLogBounded(t, limit)
     return encoded
 end
 
+-- 区域限制是访问策略，不读取正文、不累计攻击评分；计数不受日志节流影响。
+function Waf:checkRegion()
+    local policy = WAF_CONFIG._geo_policy
+    if not policy or policy.mode == 'off' then return false end
+    local location = ip.getGeoIP(self.ip)
+    local denied, reason = require('geo').denied(policy, location)
+    if not denied then return false end
+    self._security_event = true
+    if challenge.is_verify_request(ngx.var.uri) then self.count:addReqCount(self.ip) end
+    self.count:Incr('geo_denied_requests')
+    if self:shouldLogThrottled('geo_' .. reason) then
+        if location.status == 'unavailable' or location.status == 'error' then
+            ngx.log(ngx.ERR, 'GeoIP request denied: ', location.error or location.status)
+        end
+        local event = {
+            event_kind = 'region', attack_type = 'Region Control', action = 'block', status = 403,
+            request_id = self.request_id, request_time = ngx.localtime(), ip = self.ip,
+            ip_location = location.location, host = self.host, http_method = ngx.req.get_method(),
+            request_uri = escapeAudit(tostring(ngx.var.uri or '/'), 512),
+            geo = { country_code = location.country_code, country_name = location.country_name,
+                status = location.status, policy = policy.mode, reason = reason,
+                version = policy.version or 0 },
+        }
+        local encoded = cjson.encode(event)
+        if encoded then asyncLog(self.host, encoded)
+        else ngx.log(ngx.ERR, 'failed to encode region event') end
+    end
+    self:ret403('Access denied by region policy')
+    return true
+end
+
 function Waf:recordRequest(rule, body, audit_kind, audit_reason)
     local audit = rule == 'Request Audited'
     -- 每请求只记录一条现场正文；但 Request Diagnostic 这类解析失败必须单独留存
@@ -1095,6 +1126,7 @@ function Waf:process()
 
     -- 人机验证提交入口：必须在统计/名单/CC 判定之前处理，否则验证请求自身会被计入 CC 计数
     if challenge.is_verify_request(ngx.var.uri) then
+        if WAF_CONFIG.mode ~= 'off' and not self:isWhiteIp() and self:checkRegion() then return end
         if WAF_CONFIG["mode"] == "protection" then
             challenge.handle_verify(self)
         else
@@ -1114,9 +1146,6 @@ function Waf:process()
     end
 
     local is_monitor = (mode == "monitor")
-    -- 已通过人机挑战的请求使用独立 CC 额度并跳过行为检测，规则检测仍然生效。
-    local passed = self:hasPassedChallenge()
-
     if self:isBlackIp() then
         self._security_event = true
         ngx.log(ngx.WARN, "Black IP: ", self.ip)
@@ -1131,7 +1160,13 @@ function Waf:process()
             self:ret403("Your IP has been blocked")
             return
         end
-    elseif not passed and self:isCCAttack(false) then
+    end
+
+    if self:checkRegion() then return end
+    -- 通行 Cookie 仅豁免 CC/行为检测，不能绕过区域控制。
+    local passed = self:hasPassedChallenge()
+
+    if not passed and self:isCCAttack(false) then
         if is_monitor then
             -- 安全事件即使被日志节流，也不应再归类为普通审计。
             self._security_event = true
