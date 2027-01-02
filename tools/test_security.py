@@ -493,6 +493,56 @@ test('P1 one audit record per request, no duplicate',"body='UNION SELECT';method
 test('P2 Content-Length and chunked reads are bounded',"local r=require'request';ngx.var.content_length='5';body='12345';assert(r.readBody(4)==nil);ngx.var.content_length=nil;assert(r.readBody(4)==nil);assert(r.readBody(5)=='12345')")
 test('P2 challenge denial is counted before terminating exit',"WAF_CONFIG.cc_challenge='js';headers.accept='text/html';local w=require'waf':new();local denied,attacks=0,0;local ok,e=pcall(function()w.count={addChallengeCount=function()end,addReqDenyCount=function()denied=denied+1 end,addAttackCount=function()attacks=attacks+1 end};w:handleCC('cc','limit')end);assert(not ok and e.exit==403 and denied==1 and attacks==1)")
 test('P2 non-navigation CC denial is counted once',"local w=require'waf':new();local denied=0;w.count={addReqDenyCount=function()denied=denied+1 end,addAttackCount=function()end};local ok,e=pcall(function()w:handleCC('cc','limit')end);assert(not ok and e.exit==429 and denied==1)")
+test('P2 重复访问同一 IP 不会耗尽默认动态键配额',r'''
+WAF_CONFIG.statistics='on'
+local c=require'count':new()
+local counts=ngx.shared.nova_waf_count
+for i=1,204800 do c:addReqCount('203.0.113.9') end
+assert(counts:get('__dyn_count_ip_')==1)
+assert(counts:get('count_reqCount')==204800)
+assert(counts:get('count_ip_203.0.113.9')==204800)
+assert(counts:get('hourly_ip_203.0.113.9')==204800)
+assert(not counts:get('count_ip_overflow') and not counts:get('hourly_ip_overflow'))
+''')
+test('P2 各动态统计维度按实际存储前缀识别已有键',r'''
+WAF_CONFIG.statistics='on';WAF_CONFIG.max_dynamic_keys=16
+ngx.var.http_referer='https://ref.example/path'
+local c=require'count':new()
+local counts=ngx.shared.nova_waf_count
+for i=1,64 do
+    c:addReqCount('203.0.113.9')
+    c:addAttackCount('SQL Injection','203.0.113.9','app.example','/')
+    c:addAttackCount('CC Attack','203.0.113.9','app.example','/')
+end
+for _,item in ipairs({
+    {'host_','app.example',64}, {'referer_','ref.example',64}, {'ip_','203.0.113.9',64},
+    {'vuln_ip_','203.0.113.9',64}, {'cc_ip_','203.0.113.9',64},
+    {'attacker_ip_','203.0.113.9',128}, {'attack_host_','app.example',128},
+}) do
+    local prefix,value,total=unpack(item)
+    assert(counts:get('__dyn_count_'..prefix)==1,prefix)
+    assert(counts:get('count_'..prefix..value)==total,prefix)
+    assert(counts:get('hourly_'..prefix..value)==total,prefix)
+    assert(not counts:get('count_'..prefix..'overflow'),prefix)
+    assert(not counts:get('hourly_'..prefix..'overflow'),prefix)
+end
+''')
+test('P2 动态键配额满后仅新 IP 进入 overflow，已有 IP 继续计数',r'''
+WAF_CONFIG.statistics='on';WAF_CONFIG.max_dynamic_keys=16
+local c=require'count':new()
+local counts=ngx.shared.nova_waf_count
+for i=1,16 do c:addReqCount('203.0.113.'..i) end
+assert(counts:get('__dyn_count_ip_')==16 and not counts:get('count_ip_overflow'))
+c:addReqCount('203.0.113.17')
+assert(not counts:get('count_ip_203.0.113.17'))
+assert(counts:get('count_ip_overflow')==1 and counts:get('hourly_ip_overflow')==1)
+-- 小时键清理后仍应通过总计键识别已记录的 IP，不重复占用配额。
+counts:delete('hourly_ip_203.0.113.1')
+require'count':new():addReqCount('203.0.113.1')
+assert(counts:get('count_ip_203.0.113.1')==2 and counts:get('hourly_ip_203.0.113.1')==1)
+assert(counts:get('__dyn_count_ip_')==16)
+assert(counts:get('count_ip_overflow')==1 and counts:get('hourly_ip_overflow')==1)
+''')
 test('P2 classification ignores URI and distinguishes NoSQL',"local c=require'count';local _,key,_,cc=c.classifyAttack('XSS - Script Tag Injection','/account');assert(key=='xss' and not cc);_,key=c.classifyAttack('NoSQL Injection','/');assert(key=='nosql')")
 test('P2 active session is refreshed before response exit',"WAF_CONFIG.admin_password_hash=TEST_HASH;local a=require'auth';local id=a.authenticate('admin','a-secure-test-password');ngx.var.cookie_session_id=id;clock=4500;ngx.var.uri='/api/read-file';query={file='waf.conf'};pcall(require'router'.handle);assert(encoded.code==200);clock=5000;assert(a.validateSession())")
 test('P2 decoding boundary and binary string equality',r'''local d=require'decoder';assert(d.unescape('hello',1)=='hello');assert(d.unescape('%3c',1)=='<');assert(d.unescape('%253c',1)==nil);assert(d.unescape('a\0\255',1)=='a\0\255');assert(d.unescape('hello',0)==nil)''')

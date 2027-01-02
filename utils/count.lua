@@ -8,7 +8,7 @@ local DYNAMIC_KEY_TTL = 86400
 -- 按前缀限制动态统计键基数：超出后归入 <prefix>overflow，防止随机 Host/Referer/IP 撑爆统计字典
 local function dynamicKey(self, prefix, value)
     local key = prefix .. value
-    if self.cache:cacheGet(key) ~= nil then return key end
+    if self.cache:cacheGet(self.KEY_PREFIX .. key) ~= nil then return key end
     local cap = math.max(16, math.min(65536, tonumber(WAF_CONFIG and WAF_CONFIG.max_dynamic_keys) or 2048))
     local counter = "__dyn_count_" .. prefix
     local n = tonumber(self.cache:cacheGet(counter) or 0)
