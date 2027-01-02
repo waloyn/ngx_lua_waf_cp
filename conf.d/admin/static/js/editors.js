@@ -224,6 +224,12 @@ const ListEditor = {
         </section>`
 };
 
+const geoSettings = [
+    { key: 'geo_policy', label: '区域策略', modes: { off: '关闭', deny: '拒绝指定地区', allow: '仅允许指定地区' }, default: 'off' },
+    { key: 'geo_unknown_action', label: '无归属地记录', modes: { allow: '继续检测', deny: '返回 403' }, default: 'allow' },
+    { key: 'geo_private_action', label: '私网来源', modes: { allow: '继续检测', deny: '返回 403' }, default: 'allow' }
+];
+
 const basicSettings = [
     { key: 'mode', label: '运行模式', modes: { protection: '防护', monitor: '监控', off: '关闭' } },
     { key: 'cc_defence', label: 'CC 防护' },
@@ -236,12 +242,13 @@ const basicSettings = [
     { key: 'block_count', label: '触发封禁的攻击次数', min: 1, max: 10000 },
     { key: 'block_time', label: '攻击统计窗口（秒）', min: 1, max: 86400 },
     { key: 'block_timeout', label: 'IP 封禁时长（秒）', min: 1, max: 604800 },
-    { key: 'log_body_limit', label: '日志正文上限（字节）', min: 0, max: 32768 }
+    { key: 'log_body_limit', label: '日志正文上限（字节）', min: 0, max: 32768 },
+    ...geoSettings
 ];
 
 // 与 init.lua 一致：先去掉 # 注释，再去成对的双引号、单引号；最后一项覆盖同名项。
 // 保留原文偏移，基础设置只替换生效值，不重新序列化整个文件。
-function parseEditorConfig(text) {
+function parseEditorConfig(text, countryCodes, savedCountries) {
     const entries = new Map();
     const layout = [];
     let error = null;
@@ -274,10 +281,10 @@ function parseEditorConfig(text) {
     if (!error) {
         for (const field of basicSettings) {
             const entry = entries.get(field.key);
-            if (!entry && !field.modes) continue;
+            if (!entry && (!field.modes || field.default !== undefined)) continue;
             const value = entry?.value;
             if (field.modes && !Object.prototype.hasOwnProperty.call(field.modes, value)) {
-                error = { line: entry?.line, message: '请选择有效的运行模式。' };
+                error = { line: entry?.line, message: '请选择有效的' + field.label + '。' };
             } else if (field.max && (!value || !Number.isInteger(Number(value)) || Number(value) < field.min || Number(value) > field.max)) {
                 error = { line: entry.line, message: field.label + '必须为 ' + field.min + ' 至 ' + field.max + ' 的整数。' };
             } else if (['business_audit', 'suspicious_audit'].includes(field.key) && !['on', 'off'].includes(value)) {
@@ -286,12 +293,27 @@ function parseEditorConfig(text) {
             if (error) break;
         }
     }
+    if (!error) {
+        const entry = entries.get('geo_countries');
+        const countries = entry?.value || '';
+        const enabled = (entries.get('geo_policy')?.value || 'off') !== 'off';
+        if (countries.length > 1024 || (countries.trim() && countries.split(',').some(code => !/^[a-z]{2}$/i.test(code.trim())))) {
+            error = { line: entry?.line, message: '地区列表须为逗号分隔的两位国家/地区代码，最多 1024 字符。' };
+        } else if (countries.trim() && !countryCodes && countries !== savedCountries) {
+            error = { line: entry?.line, message: '请先成功读取区域状态，再校验国家/地区代码。' };
+        } else if (countries.trim() && countryCodes && countries.split(',').some(code => !countryCodes.has(code.trim().toUpperCase()))) {
+            error = { line: entry?.line, message: 'geo_countries 包含无效的国家/地区代码。' };
+        } else if (enabled && !countries.trim()) {
+            error = { line: entry?.line, message: '启用区域策略时至少选择一个国家/地区。' };
+        }
+    }
     return { entries, lines, layout, error };
 }
 
 // 预览仅允许展示基础字段的已知枚举和有界数字；其他值、注释和异常行不进入 DOM。
 function editorPreviewValue(key, entry) {
     if (!entry) return '未设置';
+    if (key === 'geo_countries' && entry.value.length <= 1024 && /^(?:[a-z]{2}(?:\s*,\s*[a-z]{2})*)?$/i.test(entry.value.trim())) return entry.value || '空列表';
     const field = basicSettings.find(item => item.key === key);
     const value = entry.value;
     if (field?.modes && Object.prototype.hasOwnProperty.call(field.modes, value)) return field.modes[value] + ' (' + value + ')';
@@ -323,7 +345,7 @@ function editorChanges(before, after) {
 
 const configFields = `
     <div class="config-grid">
-        <div v-for="field in fields" :key="field.key" class="config-item">
+        <div v-for="field in fields.filter(item => !item.key.startsWith('geo_'))" :key="field.key" class="config-item">
             <div>
                 <label :for="'cfg-' + field.key">{{ field.label }}</label>
                 <p class="muted">{{ field.key }}<span v-if="field.duplicate"> · 多次定义，仅修改第 {{ field.line }} 行</span></p>
@@ -371,21 +393,34 @@ const configConfirm = `
 
 const ConfigEditor = {
     components: { NumberedEditor },
-    props: { modelValue: String, saved: String, state: String, error: String, busy: Boolean },
-    emits: ['update:modelValue', 'retry', 'save', 'reload'],
-    data() { return { advanced: false, dialog: '' }; },
+    props: { modelValue: String, saved: String, state: String, error: String, busy: Boolean, geoStatus: Object, geoCountryCodes: Array, geoError: String },
+    emits: ['update:modelValue', 'retry', 'save', 'reload', 'retry-geo'],
+    data() { return { advanced: false, dialog: '', countrySearch: '' }; },
     computed: {
         locked() { return this.state !== 'ready' || this.busy; },
         dirty() { return this.modelValue !== this.saved; },
-        config() { return parseEditorConfig(this.modelValue); },
+        countryCodes() { return this.geoCountryCodes ? new Set(this.geoCountryCodes) : null; },
+        savedConfig() { return parseEditorConfig(this.saved, this.countryCodes); },
+        config() {
+            // 元数据暂不可用时，仅信任已保存的地区列表；后端仍执行完整校验。
+            return parseEditorConfig(this.modelValue, this.countryCodes, this.savedConfig.entries.get('geo_countries')?.value || '');
+        },
         problem() { return this.config.error; },
-        changes() { return editorChanges(parseEditorConfig(this.saved), this.config); },
+        changes() { return editorChanges(this.savedConfig, this.config); },
+        geoSelected() { return (this.config.entries.get('geo_countries')?.value || '').split(',').map(code => code.trim().toUpperCase()).filter(Boolean); },
+        geoOptions() {
+            const names = typeof Intl.DisplayNames === 'function' ? new Intl.DisplayNames(['zh-CN'], { type: 'region' }) : null;
+            const keyword = this.countrySearch.trim().toLowerCase();
+            return (this.geoCountryCodes || []).map(code => ({ code, label: names?.of(code) || code }))
+                .filter(item => (item.code + ' ' + item.label).toLowerCase().includes(keyword));
+        },
         fields() {
             return basicSettings.map(field => {
                 const entry = this.config.entries.get(field.key);
                 const options = field.modes || { on: '开启', off: '关闭' };
-                return { ...field, value: entry?.value, line: entry?.line, duplicate: !!entry?.previous,
-                    options, validOption: Object.prototype.hasOwnProperty.call(options, entry?.value) };
+                const value = entry?.value ?? field.default;
+                return { ...field, value, line: entry?.line, duplicate: !!entry?.previous,
+                    options, validOption: Object.prototype.hasOwnProperty.call(options, value) };
             });
         }
     },
@@ -395,6 +430,11 @@ const ConfigEditor = {
     },
     methods: {
         close() { this.dialog = ''; },
+        toggleCountry(code, checked) {
+            const selected = new Set(this.geoSelected);
+            if (checked) selected.add(code); else selected.delete(code);
+            this.setField('geo_countries', [...selected].sort().join(','));
+        },
         edit(text) {
             if (!this.locked) this.$emit('update:modelValue', text);
         },
@@ -441,7 +481,34 @@ const ConfigEditor = {
                     <numbered-editor ref="source" label="waf.conf 配置原文" hint="config-hint" :disabled="locked" :invalid="!!problem"
                         :class="{ 'editor-concealed': dialog }" :model-value="modelValue" @update:model-value="edit"></numbered-editor>
                 </template>
-                <template v-else>${configFields}</template>
+                <template v-else>
+                    ${configFields}
+                    <section class="editor-stack" aria-labelledby="geo-title">
+                        <h2 id="geo-title">区域控制</h2>
+                        <p class="muted">国家/地区级全局策略。命中拒绝立即返回 403，监控模式也不放行；仅允许的来源继续其他检测。WAF 关闭或 IP 白名单仍完全放行。</p>
+                        <p v-if="geoError" class="error-panel" role="alert">区域状态读取失败：{{ geoError }} <button type="button" class="btn" @click="$emit('retry-geo')">重试</button></p>
+                        <p v-else-if="!geoStatus" class="muted" role="status">正在读取 GeoIP 状态…</p>
+                        <p v-else :class="geoStatus.ready ? 'muted' : 'error-panel'" role="status">
+                            GeoIP {{ geoStatus.ready ? '可用' : '不可用，无法启用区域策略（' + geoStatus.error + '）' }} · 当前工作进程策略：{{ ({ off: '关闭', deny: '拒绝指定地区', allow: '仅允许指定地区' })[geoStatus.active_policy] }} · 版本 {{ geoStatus.version }}
+                        </p>
+                        <p class="muted">启用前检查数据库；启用后查询异常直接拒绝，不按“无归属地记录”放行。更换数据库须由运维重载 Nginx。</p>
+                        <div class="config-grid">
+                            <div v-for="field in fields.filter(item => item.key.startsWith('geo_'))" :key="field.key" class="config-item">
+                                <label :for="'cfg-' + field.key">{{ field.label }}</label>
+                                <select class="field" :id="'cfg-' + field.key" :value="field.value" :disabled="locked" @change="setField(field.key, $event.target.value)">
+                                    <option v-if="!field.validOption" :value="field.value" disabled>非标准值</option>
+                                    <option v-for="(label, key) in field.options" :key="key" :value="key">{{ label }}</option>
+                                </select>
+                            </div>
+                        </div>
+                        <label for="geo-search">国家/地区列表（已选 {{ geoSelected.length }} 项）</label>
+                        <input id="geo-search" type="search" class="field" v-model="countrySearch" :disabled="locked || !geoCountryCodes" placeholder="搜索名称或两位代码">
+                        <div class="geo-countries" role="group" aria-label="国家和地区">
+                            <label v-for="item in geoOptions" :key="item.code"><input type="checkbox" :value="item.code" :checked="geoSelected.includes(item.code)" :disabled="locked" @change="toggleCountry(item.code, $event.target.checked)"> {{ item.label }} · {{ item.code }}</label>
+                            <p v-if="geoCountryCodes && !geoOptions.length" class="muted">没有匹配的国家/地区。</p>
+                        </div>
+                    </section>
+                </template>
                 <div v-if="problem" class="error-panel editor-row" role="alert">
                     <span>{{ problem.line ? '第 ' + problem.line + ' 行：' : '' }}{{ problem.message }}</span>
                     <button v-if="problem.line" type="button" class="btn" :disabled="locked" @click="locateProblem">定位原文</button>

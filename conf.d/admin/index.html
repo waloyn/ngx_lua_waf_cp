@@ -78,7 +78,7 @@
                     <div v-show="dashboardTab === 'overview'" class="stack">
                         <div class="metrics">
                             <metric-card label="总请求量" :value="formatNumber(dashboardStats.totalRequests)" :note="`受护域名 ${dashboardStats.domainCount} 个`"></metric-card>
-                            <metric-card label="实际阻断" tone="danger-text" :value="formatNumber(dashboardStats.blockedRequests)" :note="`阻断率 ${dashboardStats.blockRate}`"></metric-card>
+                            <metric-card label="实际阻断" tone="danger-text" :value="formatNumber(dashboardStats.blockedRequests)" :note="`阻断率 ${dashboardStats.blockRate} · 区域拒绝 ${formatNumber(dashboardStats.geoDeniedRequests)}`"></metric-card>
                             <metric-card label="可疑访问" tone="warning" :value="formatNumber(dashboardStats.suspiciousRequests)" note="审计，不计入攻击"></metric-card>
                             <metric-card label="攻击源 IP" :value="formatNumber(dashboardStats.attackIpsCount)" :note="`漏洞 ${dashboardStats.vulnIpsCount} · CC ${dashboardStats.ccIpsCount}`"></metric-card>
                         </div>
@@ -218,7 +218,7 @@
                     <div class="actions"><button type="button" class="btn" @click="setLogQuickDate(0)">今日</button><button type="button" class="btn" @click="setLogQuickDate(-1)">昨日</button></div>
                     <label>事件类别<select class="field" v-model="logQuery.kind" @change="loadLogs">
                         <option value="all">全部记录</option><option value="suspicious">可疑访问</option><option value="business">业务写入</option>
-                        <option value="audit">全部审计留档</option><option value="behavior">行为异常</option><option value="attack">攻击与其他检测</option>
+                        <option value="audit">全部审计留档</option><option value="region">区域访问控制</option><option value="behavior">行为异常</option><option value="attack">攻击与其他检测</option>
                     </select></label>
                     <label>返回条数<select class="field" v-model.number="logQuery.limit"><option v-for="n in [100,300,500]" :value="n" :key="n">最新 {{ n }} 条</option></select></label>
                     <button class="btn btn-primary" :disabled="logsLoading">{{ logsLoading ? '查询中…' : '查询事件' }}</button>
@@ -236,7 +236,7 @@
             </section>
 
             <config-editor v-if="currentPage === 'settings'" v-model="configContent" :saved="savedConfigContent" :state="fileStates['waf.conf']"
-                :error="fileErrors['waf.conf']" :busy="writing || loadingRules" @retry="loadFile('waf.conf')" @save="saveFile('waf.conf')" @reload="reloadConfig"></config-editor>
+                :error="fileErrors['waf.conf']" :busy="writing || loadingRules" :geo-status="geoStatus" :geo-country-codes="geoCountryCodes" :geo-error="geoError" @retry-geo="loadGeoStatus" @retry="loadFile('waf.conf')" @save="saveFile('waf.conf')" @reload="reloadConfig"></config-editor>
         </main>
     </div>
 
@@ -249,6 +249,15 @@
                     <dt>请求时间</dt><dd>{{ modalSummary.time }}</dd><dt>来源 IP</dt><dd>{{ modalSummary.ip }} · {{ modalSummary.location }}</dd>
                     <dt>域名</dt><dd>{{ modalSummary.host }}</dd><dt>事件类型</dt><dd>{{ modalSummary.attackType }}</dd>
                     <template v-if="modalSummary.reason"><dt>审计原因</dt><dd>{{ modalSummary.reason }}</dd></template>
+                </dl>
+            </section>
+            <section v-if="modalSummary.region">
+                <h3>区域策略</h3>
+                <dl class="facts">
+                    <dt>国家/地区代码</dt><dd>{{ modalSummary.region.country_code || '无记录' }}</dd>
+                    <dt>策略模式</dt><dd>{{ modalSummary.region.policy === 'allow' ? '仅允许指定地区' : '拒绝指定地区' }}</dd>
+                    <dt>拒绝原因</dt><dd>{{ modalSummary.region.reason }}</dd>
+                    <dt>识别状态 / 策略版本</dt><dd>{{ modalSummary.region.status }} / {{ modalSummary.region.version }}</dd>
                 </dl>
             </section>
             <section v-if="modalSummary.rule">
@@ -266,7 +275,7 @@
             <section><h3>原始 JSON</h3><pre class="json">{{ modal.content }}</pre></section>
         </div>
         <template #actions>
-            <button v-if="modalSummary && !modalSummary.audit && modalSummary.ip !== '-'" class="btn danger-text" :disabled="writing || modal.rawObject.is_blocked" @click="addIpToBlacklist(modal.rawObject)">{{ modal.rawObject.is_blocked ? '已加黑' : '一键加黑' }}</button>
+            <button v-if="modalSummary && !modalSummary.audit && !modalSummary.region && modalSummary.ip !== '-'" class="btn danger-text" :disabled="writing || modal.rawObject.is_blocked" @click="addIpToBlacklist(modal.rawObject)">{{ modal.rawObject.is_blocked ? '已加黑' : '一键加黑' }}</button>
             <button class="btn btn-primary" @click="copyModalContent">{{ modalCopied ? '已复制' : '复制内容' }}</button>
         </template>
     </overlay-panel>

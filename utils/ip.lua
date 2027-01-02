@@ -10,11 +10,11 @@ local type = type
 local find = string.find
 local sub = string.sub
 local insert = table.insert
-local ngxmatch = ngx and ngx.re and ngx.re.match
 
 -- MaxMind GeoIP2 数据库实例
 local geo = nil
 local geo_init_tried = false
+local geo_error = nil
 
 -- 受信 CDN / 反向代理节点 IP/CIDR 解析缓存，避免每次请求重复解析配置字符串
 local cached_cdn_ips_str = nil
@@ -389,74 +389,26 @@ end
 
 -- 是否内网IP
 function _M.isPrivateIP(ip)
-    if not ip then
-        return false
+    if ip == 'localhost' then return true end
+    if _M.isValidIPv4(ip) then
+        local a, b = ip:match('^(%d+)%.(%d+)%.')
+        a, b = tonumber(a), tonumber(b)
+        return a == 10 or a == 127 or (a == 172 and b >= 16 and b <= 31)
+            or (a == 192 and b == 168) or (a == 100 and b >= 64 and b <= 127)
+            or (a == 169 and b == 254)
     end
-
-    -- Check for loopback IPs and localhost
-    if ip == '127.0.0.1' or ip == '::1' or ip == 'localhost' then
-        return true
-    end
-
-    -- Check for IPv4 private IP ranges
-    if ngxmatch then
-        local ipv4_match = ngxmatch(ip, '^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$', 'isjo')
-        if ipv4_match then
-            local a, b, c, d = tonumber(ipv4_match[1]), tonumber(ipv4_match[2]), tonumber(ipv4_match[3]), tonumber(ipv4_match[4])
-            if a == 10 then
-                return true
-            elseif a == 172 and b >= 16 and b <= 31 then
-                return true
-            elseif a == 192 and b == 168 then
-                return true
-            elseif a == 100 and b >= 64 and b <= 127 then  -- Carrier-Grade NAT (CGNAT)
-                return true
-            elseif a == 169 and b == 254 then  -- Link-local address
-                return true
-            end
-        end
-
-        -- Check for IPv6 private IP ranges (unique local addresses)
-        local ipv6_match = ngxmatch(ip, '^([a-fA-F0-9:]+)$', 'isjo')
-        if ipv6_match then
-            if ngxmatch(ip, '^fc[0-9a-fA-F]{2}::', 'isjo') or ngxmatch(ip, '^fd[0-9a-fA-F]{2}::', 'isjo') then
-                return true
-            end
-        end
-    else
-        -- 兼容非 OpenResty 环境（如测试脚本或离线运行时 ngx.re.match 为空）
-        local a, b, c, d = ip:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
-        if a and b and c and d then
-            a, b, c, d = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
-            if a == 10 then
-                return true
-            elseif a == 172 and b >= 16 and b <= 31 then
-                return true
-            elseif a == 192 and b == 168 then
-                return true
-            elseif a == 100 and b >= 64 and b <= 127 then
-                return true
-            elseif a == 169 and b == 254 then
-                return true
-            end
-        end
-        if ip:match("^[a-fA-F0-9:]+$") then
-            local lower_ip = ip:lower()
-            if lower_ip:match("^fc[0-9a-f0-9][0-9a-f0-9]:") or lower_ip:match("^fd[0-9a-f0-9][0-9a-f0-9]:") then
-                return true
-            end
-        end
-    end
-
     local hex = ipv6_to_hex(ip)
-    if hex then
-        if hex == '00000000000000000000000000000001' then return true end
-        local first = tonumber(hex:sub(1, 2), 16)
-        local second = tonumber(hex:sub(3, 4), 16)
-        if first == 0xfc or first == 0xfd then return true end
-        if first == 0xfe and second and second >= 0x80 and second <= 0xbf then return true end
+    if not hex then return false end
+    if hex:sub(1, 24) == '00000000000000000000ffff' then
+        local tail = hex:sub(25)
+        local octets = {}
+        for i = 1, 8, 2 do octets[#octets + 1] = tonumber(tail:sub(i, i + 1), 16) end
+        return _M.isPrivateIP(table.concat(octets, '.'))
     end
-    return false
+    local first, second = tonumber(hex:sub(1, 2), 16), tonumber(hex:sub(3, 4), 16)
+    return hex == '00000000000000000000000000000001'
+        or first == 0xfc or first == 0xfd
+        or (first == 0xfe and second >= 0x80 and second <= 0xbf)
 end
 
 local bit = require("bit")
@@ -562,101 +514,94 @@ function _M.parseCidr(cidr)
     return ips
 end
 
--- 初始化 GeoIP2 数据库
-local function initGeoIP()
-    if geo_init_tried then
-        return geo
-    end
+-- 初始化失败只记录一次；配置重载允许在依赖/文件修复后重新尝试。
+local function initGeoIP(retry)
+    if retry and not geo then geo_init_tried = false end
+    if geo_init_tried then return geo, geo_error end
     geo_init_tried = true
-
-    local ok, maxminddb = pcall(require, "resty.maxminddb")
+    local function unavailable(reason)
+        geo_error = reason
+        ngx.log(ngx.WARN, 'GeoIP unavailable: ', reason)
+        return nil, reason
+    end
+    local ok, db = pcall(require, 'resty.maxminddb')
     if not ok then
-        if ngx and ngx.log and ngx.WARN then
-            ngx.log(ngx.WARN, "lua-resty-maxminddb not installed, IP geolocation disabled")
-        end
-        return nil
+        -- LuaJIT 会缓存加载失败标记；否则显式重载也无法在依赖修复后恢复。
+        package.loaded['resty.maxminddb'] = nil
+        return unavailable('dependency_missing')
     end
-
-    local mmdb_path = CURRENT_PATH .. "conf.d/GeoLite2-Country.mmdb"
-    local f = io.open(mmdb_path, "rb")
-    if not f then
-        if ngx and ngx.log and ngx.WARN then
-            ngx.log(ngx.WARN, "GeoIP2 mmdb not found, geolocation disabled: ", mmdb_path)
-        end
-        return nil
-    end
+    local path = CURRENT_PATH .. 'conf.d/GeoLite2-Country.mmdb'
+    local f = io.open(path, 'rb')
+    if not f then return unavailable('database_missing') end
     f:close()
-
-    local ok_init, init_err = pcall(function()
-        if not maxminddb.initted() then
-            maxminddb.init(mmdb_path)
+    local initialized, ready = pcall(function()
+        if not db.initted() then
+            local result = db.init(path)
+            if not result then return false end
         end
+        return db.initted()
     end)
-    if not ok_init then
-        if ngx and ngx.log and ngx.ERR then
-            ngx.log(ngx.ERR, "GeoIP2 init failed (libmaxminddb FFI error), geolocation disabled: ", init_err)
-        end
-        return nil
+    if not initialized or not ready then return unavailable('database_init_failed') end
+    -- 即使没有该 IP 的记录也可用；查询错误不能误报为就绪。
+    local queried, result, err = pcall(db.lookup, '1.1.1.1')
+    if not queried or (not result and err ~= nil and err ~= 'not found') then
+        return unavailable('database_query_failed')
     end
-
-    local ok_check, initted = pcall(maxminddb.initted)
-    if not ok_check or not initted then
-        if ngx and ngx.log and ngx.WARN then
-            ngx.log(ngx.WARN, "Failed to init GeoLite2-Country.mmdb")
-        end
-        return nil
-    end
-
-    geo = maxminddb
-    if ngx and ngx.log and ngx.INFO then
-        ngx.log(ngx.INFO, "GeoIP2 database loaded successfully")
-    end
+    geo, geo_error = db, nil
     return geo
 end
 
--- 根据 IP 获取国家/地区信息
-function _M.getIPLocation(ip)
-    if not ip or ip == "" or ip == "unknown" then
-        return "未知"
-    end
-    
-    -- 内网 IP 直接返回
-    if _M.isPrivateIP(ip) then
-        return "内网IP"
-    end
-    
-    local db = initGeoIP()
-    if not db then
-        return "未知"
-    end
-    
-    -- 使用 maxminddb.lookup(ip) 查询
-    local ok, res, err = pcall(function()
-        return db.lookup(ip)
-    end)
-    
-    if not ok or not res then
-        return "未知"
-    end
-
-    -- 尝试获取中文国家名，如果没有则使用英文
-    local country_name = nil
-    if res.country and res.country.names then
-        country_name = res.country.names["zh-CN"] or res.country.names["en"]
-    end
-    -- 尝试获取中文地区名，如果没有则使用英文
-    local region_name = nil
-    if res.city and res.city.names then
-        region_name = res.city.names["zh-CN"] or res.city.names["en"]
-    end    
-    if region_name then
-        if country_name then
-            country_name = country_name .. "-" .. region_name
-        else
-            country_name = region_name
+function _M.geoReady(retry)
+    local was_ready = geo ~= nil
+    local db, err = initGeoIP(retry)
+    if db and retry and was_ready then
+        local ok, record, lookup_err = pcall(db.lookup, '1.1.1.1')
+        if not ok or (not record and lookup_err ~= nil and lookup_err ~= 'not found') then
+            return false, 'database_query_failed'
         end
     end
-    return country_name or "未知"
+    return db ~= nil, err
+end
+
+function _M.getGeoIP(address)
+    -- 只缓存当前 access 请求最后一次查询，不建立无界 IP 缓存。
+    local ctx = ngx.get_phase and ngx.get_phase() == 'access' and ngx.ctx
+    if ctx and ctx.waf_geo_address == address and ctx.waf_geo_result then
+        return ctx.waf_geo_result
+    end
+    local result
+    if not _M.isValidIP(address) then
+        result = { status = 'unknown', location = '未知' }
+    elseif _M.isPrivateIP(address) then
+        result = { status = 'private', location = '内网IP' }
+    else
+        local db, err = initGeoIP()
+        if not db then
+            result = { status = 'unavailable', location = '未知', error = err }
+        else
+            local ok, record, lookup_err = pcall(db.lookup, address)
+            if not ok or (not record and lookup_err ~= nil and lookup_err ~= 'not found') then
+                result = { status = 'error', location = '未知', error = 'database_query_failed' }
+            else
+                local country = record and record.country
+                local code = country and country.iso_code
+                local names = country and country.names
+                local name = names and (names['zh-CN'] or names.en)
+                local city_names = record and record.city and record.city.names
+                local city = city_names and (city_names['zh-CN'] or city_names.en)
+                local location = name or code or '未知'
+                if city then location = location .. '-' .. city end
+                result = { status = code and 'ok' or 'unknown', country_code = code,
+                    country_name = name, location = location }
+            end
+        end
+    end
+    if ctx then ctx.waf_geo_address, ctx.waf_geo_result = address, result end
+    return result
+end
+
+function _M.getIPLocation(address)
+    return _M.getGeoIP(address).location
 end
 
 return _M

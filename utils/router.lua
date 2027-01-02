@@ -129,6 +129,8 @@ function _M.handle()
         local period = args and argString(args.period)
         local stats = api.getStats(period)
         response(stats)
+    elseif uri == '/api/geo-status' and method == 'GET' then
+        response(api.getGeoStatus())
     elseif uri == "/api/stats/attack_distribution" and method == "GET" then
         local distribution = api.getAttackDistribution()
         response(distribution)
@@ -264,11 +266,11 @@ function _M.handle()
                 response({ message = "Missing file or content parameter" }, 400)
                 return
             end
-            local success = api.saveFile(data.file, data.content)
+            local success, message, status = api.saveFile(data.file, data.content)
             if success then
                 response({ message = "File saved successfully", success = true })
             else
-                response({ message = "Failed to save file or access denied" }, 500)
+                response({ message = status and message or '文件写入失败，请检查权限、存储空间或文件占用', success = false }, status or 500)
             end
         end
 
